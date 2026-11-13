@@ -28,7 +28,7 @@ config = {
         'factorization': 'cauchy',
         'subspace': 'full',
         'uncoupled_factor_inputs': {
-            'eta_count_per_rank': {1: 4, 2: 4, 3: 3, 4: 3, 5: 2, 6: 2, 7: 2, 8: 2},
+            'eta_max_per_rank': {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8},
             'l_max_per_rank': {1: 0, 2: 2, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
         },
         'intermediates': {'young_kappa': 'all_valid', 'block_rotation': {'policy': 'all_valid'}},

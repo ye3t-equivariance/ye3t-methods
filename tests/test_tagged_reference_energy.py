@@ -113,7 +113,7 @@ def test_configured_tagged_ard_reference_columns_and_uncertainty(tagged_referenc
     np.testing.assert_allclose(actual["total_energy_std_eV"], expected["total_energy_std_eV"], atol=1e-12)
 
 
-def test_saved_export_example_preserves_model_and_auto_metadata(tagged_reference_problem):
+def test_saved_export_example_preserves_model_and_writes_direct_input(tagged_reference_problem):
     config, basis, frames = tagged_reference_problem
     model = LinearModel(basis).fit(frames, config=config)
     output = Path(os.environ["YE3T_WORKFLOW_ROOT"])/"quickstart_linear"
@@ -128,7 +128,7 @@ def test_saved_export_example_preserves_model_and_auto_metadata(tagged_reference
     assert payload["schedule_binding"]["hash"]
     assert payload["tagged_execution_portfolio"]["certificate"]["passed"]
     assert (artifact.parent/"atoms.data").is_file()
-    assert "block_policy auto" in (artifact.parent/"in.ye3t").read_text()
+    assert "block_policy direct" in (artifact.parent/"in.ye3t").read_text()
     restored = LinearModel.read(artifact)
     probe = result["atoms"].copy()
     probe.calc = model.ase_calculator(evaluator="torch")

@@ -31,7 +31,7 @@ config = {
         "parent": {"young_lambda": "(2,1)", "L": 1, "parity": "odd"},
         "factorization": "cauchy", "subspace": "full",
         "uncoupled_factor_inputs": {
-            "eta_count_per_rank": {3: 3}, "l_max_per_rank": {3: 1}},
+            "eta_max_per_rank": {3: 3}, "l_max_per_rank": {3: 1}},
         "intermediates": {"young_kappa": "all_valid",
                           "block_rotation": {"policy": "all_valid"}},
     },

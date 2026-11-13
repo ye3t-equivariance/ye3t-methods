@@ -1,10 +1,11 @@
-"""Fit LASSO and ARD models on the same 100-feature Ni density basis.
+"""Fit LASSO, ARD, and a supplied Ridge on the same Ni density basis.
 
 Requires the scikit-learn fitting extra. ARD also provides predictive uncertainty.
 """
 import os
 from pathlib import Path
 from ase.io import read
+from sklearn.linear_model import Ridge
 from ye3t import YE3TRepresentation
 from ye3t_methods import Basis, LinearModel
 
@@ -26,7 +27,7 @@ config = {
         'factorization': 'cauchy',
         'subspace': 'full',
         'uncoupled_factor_inputs': {
-            'eta_count_per_rank': {1: 4, 2: 4, 3: 3, 4: 3, 5: 2, 6: 2, 7: 2, 8: 2},
+            'eta_max_per_rank': {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8},
             'l_max_per_rank': {1: 0, 2: 2, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
         },
         'intermediates': {'young_kappa': 'all_valid', 'block_rotation': {'policy': 'all_valid'}},
@@ -80,6 +81,7 @@ config = {
 structures = read(config["metadata"]["training_structures"], index=":")
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
+print("coefficient-free catalogue preview", basis.catalogue.counts()["by_component"])
 output = Path(config["metadata"]["output_path"])
 output.mkdir(parents=True, exist_ok=True)
 
@@ -90,14 +92,33 @@ config["model"]["fit"] = {"solver": "ard", "solver_options": {"column_scaling": 
 ard = LinearModel(basis).fit(structures, config=config)
 ard_path = ard.write(output / "ni_ard.pt")
 
+# A supplied estimator receives actual weighted rows. Its own alpha sets its
+# penalty, including E0 correction columns when fit_E0=True. Here E0 is fixed
+# at the value fitted above, and the external penalty acts on descriptors.
+config["model"]["fit"] = {
+    "solver": "external", "objective": "physical_mse",
+    "solver_options": {"max_design_bytes": 512 * 1024**2},
+    "weights": {"energy": 1.0, "forces": 1.0},
+}
+config["model"]["reference_energy"] = {
+    "per_species_E0_eV": dict(ard.reference_energies), "fit_E0": False,
+}
+external = LinearModel(basis).fit(
+    structures, config=config, regressor=Ridge(alpha=1e-8, fit_intercept=False, solver="svd"),
+)
+external_path = external.write(output / "ni_external_ridge.pt")
+
 restored = LinearModel.read(ard_path)
 atoms = read(config["metadata"]["evaluation_structure"])
+metrics = restored.score([atoms], config=config)
 atoms.calc = restored.ase_calculator(evaluator=config["runtime"]["evaluator"],
                                      neighbors=config["runtime"]["neighbors"])
 uncertainty = restored.predict_uncertainty(atoms)
 print(basis)
 print("LASSO model", lasso_path)
 print("ARD model", ard_path)
+print("supplied Ridge model", external_path)
+print("held-out ARD metrics", metrics)
 print("energy / eV", atoms.get_potential_energy())
 print("atomic energy standard deviation range / eV",
       uncertainty["atomic_energy_std_eV"].min(), uncertainty["atomic_energy_std_eV"].max())

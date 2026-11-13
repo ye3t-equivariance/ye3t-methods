@@ -1,10 +1,13 @@
-"""Scalar shell-role features shared with the canonical message-passing source.
+"""Compiler-owned scalar moment features and their shared linear runtime.
 
 The energy readout uses S_q-trivial, L=0, even multiplets. Internal Cauchy
 Young types remain compiler-selected. No quadratic neural readout is inserted.
+Unfiltered C2 density uses the same execution and derivative path with zero
+retained tags. Its source and labels remain ordinary density throughout.
 """
 
 from copy import deepcopy
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
 from pathlib import Path
@@ -23,56 +26,154 @@ def _bytes(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+def _json_chunks(value):
+    """Canonical model JSON with one compiler source resident at a time."""
+    if isinstance(value, Mapping):
+        if "coordinates" in value and "coefficient" in value:
+            # One exact monomial record is bounded by its factor list. Encode
+            # it in one call while keeping source/descriptor collections streamed.
+            yield _bytes(value)
+            return
+        yield b"{"
+        for index, key in enumerate(sorted(value)):
+            if index:
+                yield b","
+            # Rank-indexed config maps use integer keys. Match json.dumps'
+            # quoted-key convention as well as its ordering.
+            name = key if isinstance(key, str) else _bytes(key).decode()
+            yield _bytes(name)
+            yield b":"
+            yield from _json_chunks(value[key])
+        yield b"}"
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        if isinstance(value, (tuple, list)) and all(
+                item is None or isinstance(item, (str, bool, int, float)) for item in value):
+            # Numerical execution vectors need no recursive per-number encoder.
+            # Bound each temporary while preserving canonical JSON exactly.
+            yield b"["
+            for begin in range(0, len(value), 4096):
+                if begin:
+                    yield b","
+                yield _bytes(value[begin:begin+4096])[1:-1]
+            yield b"]"
+            return
+        yield b"["
+        for index in range(len(value)):
+            if index:
+                yield b","
+            # Index directly: iterator/enumerate state can retain an entire
+            # completed source while the following source is decoded.
+            yield from _json_chunks(value[index])
+        yield b"]"
+    else:
+        yield _bytes(value)
+
+
+def _model_hash(value):
+    digest = hashlib.sha256()
+    for chunk in _json_chunks(value):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _catalogue_content_hash(compiled):
+    """Compare exact source content across optional reference-table storage.
+
+    Check all original hashes first. Coupling hashes include upstream storage
+    choices; requests, labels, exact physical maps and validation fields must
+    agree with the current canonical compiler independently of those choices.
+    """
+    body = {key: value for key, value in compiled.items() if key != "self_hash"}
+    if _model_hash(body) != compiled["self_hash"]:
+        raise ValueError("Scalar moment saved source hash differs from canonical construction.")
+    sources = body.pop("sources")
+    source_hashes = []
+    for index in range(len(sources)):
+        source = sources[index]
+        physical = {key: value for key, value in source.items() if key != "self_hash"}
+        if _model_hash(physical) != source["self_hash"]:
+            raise ValueError("Scalar moment saved source map hash differs from canonical construction.")
+        physical.pop("coupling_hash", None)
+        source_hashes.append(_model_hash(physical))
+        del physical, source
+    body["sources"] = source_hashes
+    return _model_hash(body)
+
+
+def uses_compiler_scalar_config(config):
+    """Select the existing moment-source evaluator from the physical config."""
+    if not isinstance(config, Mapping):
+        return False
+    kind = config.get("tensor_product", {}).get("kind")
+    family = config.get("single_factors", {}).get("radial", {}).get("family")
+    return kind == "shell_density" or (
+        kind == "density" and family == "chebyshev_c2_origin_regular_v1")
+
+
 def resolve_shell_basis(config, representation, runtime):
-    """Resolve the scalar physical shell image before compiling coefficients."""
+    """Resolve the physical scalar image before compiling coefficients."""
     if not isinstance(representation, YE3TRepresentation):
-        raise TypeError("Shell basis needs ye3t.YE3TRepresentation.from_config(...).")
+        raise TypeError("Scalar moment basis needs ye3t.YE3TRepresentation.from_config(...).")
     _keys(config, {"single_factors", "tensor_product", "catalogue"}, "basis")
     _keys(config["tensor_product"], {"kind"}, "tensor_product")
+    source_kind = config["tensor_product"]["kind"]
+    if not uses_compiler_scalar_config(config):
+        raise ValueError("Compiler scalar sources require shell_density or unfiltered C2 density.")
+    shell = source_kind == "shell_density"
     factors = config["single_factors"]
     _keys(factors, {"species", "radial", "chemical"}, "single_factors")
     species = tuple(factors["species"])
     if not species or any(not isinstance(x, str) or not x for x in species) or len(set(species)) != len(species):
-        raise ValueError("Shell species must be a nonempty unique sequence.")
+        raise ValueError("Scalar moment species must be a nonempty unique sequence.")
     if factors.get("chemical", {"kind": "explicit"}) != {"kind": "explicit"}:
-        raise ValueError("Shell linear models currently require explicit chemistry.")
+        raise ValueError("Scalar moment linear models currently require explicit chemistry.")
     radial = factors["radial"]
-    _keys(radial, {"family", "cutoff_A", "shells", "orthogonalization"}, "radial")
+    _keys(radial, {"family", "cutoff_A", "shells", "orthogonalization", "include_background"}
+          if shell else {"family", "cutoff_A"}, "radial")
     cutoff = float(radial["cutoff_A"])
     if not np.isfinite(cutoff) or cutoff <= 0:
-        raise ValueError("Shell cutoff_A must be finite and positive.")
+        raise ValueError("Scalar moment cutoff_A must be finite and positive.")
     if (representation.group != "O3" or representation.subspace != "full"
             or representation.factorization != "cauchy" or representation.L != 0 or representation.parity != "even"):
-        raise ValueError("Shell linear energy requires Cauchy factorization, L=0 and even parity.")
+        raise ValueError("Scalar moment linear energy requires Cauchy factorization, L=0 and even parity.")
     if any(representation.parent_partition(n) != (n,) for n in representation.ranks):
         raise ValueError("Commuting shell products require the symmetric complete-factor parent.")
     if representation.hidden_sectors is not None:
         raise ValueError("A fixed linear basis has no hidden sectors.")
     catalogue = deepcopy(config["catalogue"])
     _keys(catalogue, {"ranks", "nmax_per_rank", "lmax_per_rank", "max_source_blocks",
-        "source_block_partitions_by_rank", "shell_occupancies_by_rank"}, "catalogue")
+        "source_block_partitions_by_rank", "shell_occupancies_by_rank", "source_contents_by_rank"}, "catalogue")
     ranks = tuple(catalogue["ranks"])
     if ranks != tuple(representation.ranks):
-        raise ValueError("Shell catalogue ranks must match representation.ranks.")
+        raise ValueError("Scalar moment catalogue ranks must match representation.ranks.")
     nmax = _rank_map(catalogue["nmax_per_rank"], ranks, "nmax_per_rank", 1)
     lmax = _rank_map(catalogue["lmax_per_rank"], ranks, "lmax_per_rank", 0)
     capacity = representation.to_dict()["uncoupled_factor_inputs"]
     for rank in ranks:
-        if (nmax[rank] > capacity["eta_count_per_rank"][rank]
+        if (("eta_count_per_rank" in capacity
+             and nmax[rank] > capacity["eta_count_per_rank"][rank])
                 or lmax[rank] > capacity["l_max_per_rank"][rank]):
-            raise ValueError("Shell catalogue exceeds representation input capacity; update uncoupled_factor_inputs to cover its radial and angular channels.")
-    _keys(runtime, {"device", "dtype", "evaluator", "neighbors", "compiled_cache_dir"}, "runtime")
+            raise ValueError("Scalar moment catalogue exceeds representation input capacity; update uncoupled_factor_inputs to cover its radial and angular channels.")
+    for name in ("eta_max_per_rank", "retained_max_per_rank"):
+        if name in capacity:
+            catalogue[name] = capacity[name]
+    _keys(runtime, {"device", "dtype", "evaluator", "neighbors", "compiled_cache_dir", "cache"}, "runtime")
+    cache = runtime.get("cache", {})
+    if (not isinstance(cache, dict) or set(cache) - {"mode", "directory"}
+            or cache.get("mode", "auto") not in {"auto", "off", "read_only", "refresh"}):
+        raise ValueError("Scalar moment cache accepts directory and mode=auto/off/read_only/refresh.")
     if runtime.get("dtype", "float64") != "float64":
-        raise ValueError("Shell linear fitting uses float64.")
+        raise ValueError("Scalar moment linear fitting uses float64.")
     device = str(runtime.get("device", "cpu"))
     if device != "cpu" and not device.startswith("cuda"):
-        raise ValueError("Shell device must be cpu or cuda.")
+        raise ValueError("Scalar moment device must be cpu or cuda.")
     evaluator = runtime.get("evaluator", "auto")
     if evaluator not in {"auto", "native", "torch"} or runtime.get("neighbors", "ase") != "ase":
-        raise ValueError("Shell runtime uses auto/native/torch evaluation and ASE neighbors.")
-    source = couplings.shell_filtered_source_plan(radial["family"], max(nmax.values()),
+        raise ValueError("Scalar moment runtime uses auto/native/torch evaluation and ASE neighbors.")
+    source = (couplings.shell_filtered_source_plan(radial["family"], max(nmax.values()),
         max(lmax.values()), radial["shells"], radial.get("orthogonalization"),
-        evaluation_coordinates="physical_shells")
+        evaluation_coordinates="physical_shells", include_background=radial.get("include_background", False))
+        if shell else None)
     selection = representation.to_dict().get("source_sectors")
     if selection is None:
         selection = {"young_lambda": "symmetric_only", "L": [0], "parity": "even"}
@@ -81,20 +182,22 @@ def resolve_shell_basis(config, representation, runtime):
     if (selection["young_lambda"] != "symmetric_only" or selection["parity"] != "even"
             or selection.get("L", [selection.get("L_max")]) != [0]):
         raise ValueError("Linear scalar energy needs shell-symmetric L=0 even source sectors; internal Young types are selected by intermediates.")
-    catalogue.update(source_family_id=source["family_id"], source_family_plan=source,
-        basis_coordinates="formal_cauchy", shell_role_action="permutation",
+    catalogue.update(source_family_id=source["family_id"] if shell else radial["family"],
         tag_counts=[0], input_Lmax=0, source_sectors=selection,
         intermediate_selection=representation.to_dict()["intermediates"])
+    if shell:
+        catalogue.update(source_family_plan=source,
+            basis_coordinates="formal_cauchy", shell_role_action="permutation")
     request = couplings.tagged_cauchy_carriers_request(catalogue=catalogue, species=species)
     report = couplings.count(request)
     if not report["multiplet_count"] or report["physical_image_rank"] != report["multiplet_count"]:
-        raise ValueError("Shell basis needs a nonempty independent physical scalar image.")
-    payload = {"source": "shell_density", "species": species, "cutoff_A": cutoff,
+        raise ValueError("Scalar moment basis needs a nonempty independent physical scalar image.")
+    payload = {"source": source_kind, "species": species, "cutoff_A": cutoff,
         "representation": representation.to_dict(), "request": request,
         "runtime": {"device": device, "dtype": "float64", "evaluator": evaluator, "neighbors": "ase"},
-        "components": [{"name": "shell_density", "kind": "shell_density"}],
+        "components": [{"name": source_kind, "kind": source_kind}],
         "warnings": [], "capability_report": {"basis_create_available": True,
-            "requested_neighbors": "ase", "component_count_status": {"shell_density": "exact_compiler_count"}},
+            "requested_neighbors": "ase", "component_count_status": {source_kind: "exact_compiler_count"}},
         "multiplet_count": report["multiplet_count"]}
     encoded = _bytes(payload)
     return BasisResolution(encoded.decode(), hashlib.sha256(encoded).hexdigest()), report
@@ -102,7 +205,8 @@ def resolve_shell_basis(config, representation, runtime):
 
 def initialize_shell_basis(basis, config, representation, runtime):
     resolution, report = resolve_shell_basis(config, representation, runtime)
-    basis.source = "shell_density"
+    basis.source = resolution.to_dict()["source"]
+    basis._compiler_scalar = True
     basis.elements = tuple(resolution.to_dict()["species"])
     basis.cutoff = resolution.to_dict()["cutoff_A"]
     basis.backend = runtime.get("evaluator", "auto")
@@ -114,48 +218,188 @@ def initialize_shell_basis(basis, config, representation, runtime):
     basis._descriptor = None
     basis._labels = ()
     basis._shell_compiled = None
+    basis._shell_compiler_hash = None
     return basis
 
 
-def materialize_shell_basis(basis):
-    if basis._descriptor is not None:
+@torch.inference_mode(False)
+def materialize_shell_basis(basis, *, catalogue=False):
+    # Persistent compiler tensors also serve later force/Jacobian requests.
+    if basis._descriptor is not None and (not catalogue or basis._shell_compiled is not None):
         return
     from .linear import FeatureLabel
+    from ye3t.cache.artifacts import YE3TArtifactStore
 
-    compiled = couplings.compile(basis._resolved["request"],
-        cache_dir=basis._construction["runtime"].get("compiled_cache_dir"))
-    plan = couplings.tagged_cauchy_carrier_model_plan(compiled, sector_policy="tagged_mixed")
+    store = YE3TArtifactStore()
+    cache_dir = basis._construction["runtime"].get("compiled_cache_dir")
+    if cache_dir is None and store.mode != "off":
+        cache_dir = store.directory / "source_catalogues"
+    if catalogue:
+        # Export and saved-map verification need the exact canonical sources.
+        # Evaluation reuses the compiler's persistent numerical schedule.
+        materialize_shell_basis(basis)
+        compiled = couplings.compile(basis._resolved["request"],
+            cache_dir=cache_dir, stream_sources=store.mode != "off")
+        # Explicit exact-map verification retains the expanded representation.
+        # Its storage identity differs from the factorized execution artifact.
+        basis._shell_compiled = compiled
+        return
+    graph = couplings.compile(basis._resolved["request"], cache_dir=cache_dir,
+        graph_options={"target_L": 0, "parity": 1, "hidden_channels": 4,
+                       "support_realization": "ordered_tags"})
+    plan = graph["source_plan"]
+    bind_shell_runtime(basis, plan)
+
+
+def bind_shell_runtime(basis, plan):
+    """Bind compiler-owned execution maps without reconstructing source terms."""
+    from .linear import FeatureLabel
     if len(plan["schedules"]) != 1:
-        raise ValueError("Shell energy must have one zero-tag source schedule.")
+        raise ValueError("Scalar moment energy must have one zero-tag source schedule.")
     inventory = plan["schedules"][0]["inventory"]
+    if len({row["label"]["coordinate_id"] for row in inventory}) != len(inventory):
+        raise ValueError("Scalar moment execution repeats an independent coordinate")
+    if any(tuple(row["component_slice"]) != (i, i+1) for i, row in enumerate(inventory)):
+        raise ValueError("Scalar moment execution has invalid component ordering")
+    coordinate_channels = ({coordinate: record["request"]["channels"]
+        for record in basis.catalogue.counts()["selected_records"]
+        for coordinate in record["request"]["selected_coordinates"]}
+        if basis.source == "density" else {})
     labels = []
     for row in inventory:
         label = row["label"]
+        invariant_action = (tuple(label["shell_partition"]) == (label["shell_role_degree"],)
+            if basis.source == "shell_density" else
+            label["tag_count"] == 0 and tuple(label["tag_partition"]) == ())
         if (label["target_L"] != 0 or label["target_parity"] != 1
-                or tuple(label["shell_partition"]) != (label["shell_role_degree"],)
+                or not invariant_action
                 or row["component_slice"][1] - row["component_slice"][0] != 1):
-            raise ValueError("Shell scalar coefficient cannot weight a non-invariant multiplet.")
-        labels.append(FeatureLabel(len(labels), "shell_density", label["coordinate_id"],
-            {"N": label["rank"], "L": 0, "parity": "even", "compiler_label": label}))
+            raise ValueError("Scalar moment scalar coefficient cannot weight a non-invariant multiplet.")
+        fields = {"N": sum(label["block_sizes"]), "L": 0, "parity": "even", "compiler_label": label}
+        if basis.source == "density":
+            fields["radial_indices"] = tuple(channel["radial_channel"]
+                for channel, size in zip(coordinate_channels[label["coordinate_id"]], label["block_sizes"], strict=True)
+                for _ in range(size))
+            fields["input_angular_momenta"] = tuple(channel["l"]
+                for channel, size in zip(coordinate_channels[label["coordinate_id"]], label["block_sizes"], strict=True)
+                for _ in range(size))
+        labels.append(FeatureLabel(len(labels), basis.source, label["coordinate_id"], fields))
     if len(labels) != basis._resolved["multiplet_count"]:
-        raise ArithmeticError("Shell coefficient count differs from the independent plan.")
+        raise ArithmeticError("Scalar moment coefficient count differs from the independent plan.")
     device = basis._resolved["runtime"]["device"]
     source = _TaggedCauchyOccurrenceSource(plan["schedules"], basis.elements, basis.cutoff,
         backend="reference" if basis.backend == "torch" else "native", dtype=torch.float64).to(device)
     basis._descriptor = source
     basis._labels = tuple(labels)
-    basis._shell_compiled = compiled
+    basis._shell_compiler_hash = plan["source_catalogue_hash"]
+    basis._shell_runtime_plan = plan
 
 
+def _batched_shell_gradients(source, density, types, displacement, edges, derivatives, stress, *, edge_rows=False):
+    """Native dB/dA adjoints contracted with reusable per-edge derivatives.
+
+    The compiler supplies every polynomial coefficient. The core batched
+    product-rule kernel shares its input across output seeds. Compute each
+    physical factor's Cartesian derivatives once, then apply the explicit
+    chain rule for positions and homogeneous strain. Periodic images retain
+    their displacement in the strain term; self-image position terms cancel.
+    Edge rows support full descriptor Jacobians; accumulated rows serve linear
+    fitting. Contracted model inference retains its existing autograd path.
+    """
+    from ye3t.runtime.execution_plan import (
+        _shared_monomial_output_tables, symmetric_power_shared_monomial_batched_adjoint)
+
+    program = source.programs["0"]
+    columns = source.primitive_indices_0.index_select(0, program.input_components)
+    inputs = density.detach().index_select(1, columns)
+    displacement = displacement.detach()
+    factor_derivatives = source.edge_factor_derivatives(
+        displacement, types, edges, len(types)).index_select(1, columns)
+    width = program.schedule["output_dimension"]
+    # Bound the dense seed and density-adjoint workspace to approximately 32 MiB.
+    chunk = max(1, min(32, (32*1024**2)//max(1, len(types)*(width+density.shape[1])*density.element_size())))
+    total = width*len(source.species)
+    factorized = getattr(program, "factorized", None)
+    tables = (tuple(factorized.buffers()) if factorized is not None else
+              (program.cpu_counts_joint, program.output_offsets, program.coefficient_terms,
+               program.coefficient_outputs, program.coefficient_values))
+    versions = tuple(None if value.is_inference() else value._version for value in tables)
+    cached = getattr(program, "_shell_gradient_chunks", None)
+    if (cached is None or None in versions or cached[1:3] != (versions, chunk)
+            or not all(previous is current for previous, current in zip(cached[0], tables))):
+        prepared = []
+        for begin in range(0, total, chunk):
+            selected = torch.arange(begin, min(begin+chunk, total), device=density.device)
+            outputs, inverse = torch.unique(selected % width, sorted=True, return_inverse=True)
+            if factorized is not None:
+                prepared.append((selected, selected % width, width, None))
+            else:
+                reduced = _shared_monomial_output_tables(*tables[1:], outputs)
+                prepared.append((selected, inverse, len(outputs), reduced))
+        # Keep original tensor identities/versions to invalidate on replacement
+        # or load_state_dict. Cache only row maps, not repeated dense count tables.
+        cached = (tables, versions, chunk, prepared)
+        program._shell_gradient_chunks = None if None in versions else cached
+    # Group edges by their center for matrix products with the center adjoint.
+    # These geometry matrices serve every feature chunk; restore original
+    # edge order before position/strain accumulation. During preparation,
+    # their total storage is at most one additional factor-derivative array.
+    edge_chunk = max(1, (32*1024**2)//max(
+        1, chunk*(len(columns)+3)*density.element_size()))
+    edge_blocks = []
+    for first in range(0, len(displacement), edge_chunk):
+        last = min(first+edge_chunk, len(displacement))
+        centers, inverse_centers = torch.unique(edges[0, first:last], sorted=True, return_inverse=True)
+        groups = []
+        for center_index, center in enumerate(centers):
+            indices = torch.nonzero(inverse_centers == center_index).flatten()
+            matrix = factor_derivatives[first:last].index_select(0, indices).permute(1, 0, 2).reshape(
+                len(columns), 3*len(indices))
+            groups.append((int(center), indices, matrix))
+        edge_blocks.append((first, last, groups))
+    del factor_derivatives
+    for selected, inverse, output_width, reduced in cached[3]:
+        size = len(selected)
+        seeds = density.new_zeros((size, len(types), output_width))
+        rows = torch.arange(size, device=density.device)
+        seeds[rows[:, None], torch.arange(len(types), device=density.device)[None, :],
+              inverse[:, None]] = (types[None, :] == (selected//width)[:, None]).to(density.dtype)
+        adjoint = (factorized.batched_adjoint(inputs, seeds) if factorized is not None else
+            symmetric_power_shared_monomial_batched_adjoint(seeds, inputs,
+                program.cpu_counts_joint.index_select(0, reduced[0]), *reduced[1:], backend="native"))
+        position_gradient = density.new_zeros((size, len(types), 3)) if derivatives else None
+        strain_gradient = density.new_zeros((size, 3, 3)) if stress else None
+        for first, last, groups in edge_blocks:
+            endpoints = edges[:, first:last]
+            gradient = density.new_empty((size, last-first, 3))
+            for center, indices, matrix in groups:
+                values = (adjoint[:, center] @ matrix).reshape(size, len(indices), 3)
+                gradient.index_copy_(1, indices, values)
+            if edge_rows:
+                yield selected, first, last, gradient
+            if derivatives:
+                position_gradient.index_add_(1, endpoints[0], -gradient)
+                position_gradient.index_add_(1, endpoints[1], gradient)
+            if stress:
+                strain_gradient += torch.einsum("ea,bec->bac", displacement[first:last], gradient)
+        if not edge_rows:
+            yield ([position_gradient] if derivatives else []) + ([strain_gradient] if stress else [])
+
+
+@torch.inference_mode(False)
+@torch.enable_grad()
 def shell_geometry(basis, atoms, derivatives=False, stress=False, coefficients=None):
     """Evaluate canonical site features and their total-energy design rows."""
     materialize_shell_basis(basis)
     if len(atoms) == 0 or set(atoms.get_chemical_symbols()) - set(basis.elements):
-        raise ValueError("Shell structures must be nonempty and use the configured species.")
+        raise ValueError("Scalar moment structures must be nonempty and use the configured species.")
     if stress and atoms.get_volume() <= 0:
-        raise ValueError("Shell stress requires a positive cell volume.")
+        raise ValueError("Scalar moment stress requires a positive cell volume.")
     device = basis._resolved["runtime"]["device"]
-    positions = torch.tensor(atoms.positions, dtype=torch.float64, device=device, requires_grad=derivatives)
+    source = basis._descriptor
+    native_rows = coefficients is None and source.backend == "native" and torch.device(device).type == "cpu"
+    positions = torch.tensor(atoms.positions, dtype=torch.float64, device=device,
+                             requires_grad=derivatives and not native_rows)
     types = torch.tensor([basis.elements.index(s) for s in atoms.get_chemical_symbols()], device=device)
     i, j, shifts = neighbor_list("ijS", atoms, basis.cutoff)
     edges = torch.tensor(np.array([i, j]), dtype=torch.long, device=device)
@@ -163,9 +407,9 @@ def shell_geometry(basis, atoms, derivatives=False, stress=False, coefficients=N
     displacement = positions[edges[1]] - positions[edges[0]] + torch.tensor(shifts, dtype=torch.float64, device=device) @ cell
     if len(displacement) and bool((torch.linalg.vector_norm(displacement, dim=-1) == 0).any()):
         raise ValueError("Coincident occurrences are invalid for shell angular factors.")
-    strain = torch.zeros((3, 3), dtype=torch.float64, device=device, requires_grad=stress)
+    strain = torch.zeros((3, 3), dtype=torch.float64, device=device,
+                         requires_grad=stress and not native_rows)
     displacement = displacement @ (torch.eye(3, dtype=torch.float64, device=device) + strain)
-    source = basis._descriptor
     edge, density = source.geometry_values(displacement, types, edges, len(atoms))
     support = {"centers": torch.arange(len(atoms), device=device),
                "tag_edges": torch.empty((len(atoms), 0), dtype=torch.long, device=device)}
@@ -179,21 +423,78 @@ def shell_geometry(basis, atoms, derivatives=False, stress=False, coefficients=N
     if derivatives or stress:
         variables = ([positions] if derivatives else []) + ([strain] if stress else [])
         force_rows, stress_rows = [], []
-        for component in sums:
-            gradients = torch.autograd.grad(component, variables, retain_graph=True)
-            if derivatives:
-                force_rows.append(-gradients[0].detach().cpu().numpy().reshape(-1))
-            if stress:
-                matrix = gradients[-1].detach().cpu().numpy() / atoms.get_volume()
-                matrix = (matrix + matrix.T) / 2
-                stress_rows.append(matrix[[0, 1, 2, 1, 0, 0], [0, 1, 2, 2, 2, 1]])
+        if native_rows:
+            for gradients in _batched_shell_gradients(
+                    source, density, types, displacement, edges, derivatives, stress):
+                if derivatives:
+                    force_rows.extend(-gradients[0].detach().cpu().numpy().reshape(len(gradients[0]), -1))
+                if stress:
+                    matrix = gradients[-1].detach().cpu().numpy() / atoms.get_volume()
+                    matrix = (matrix + matrix.transpose(0, 2, 1)) / 2
+                    stress_rows.extend(matrix[:, [0, 1, 2, 1, 0, 0], [0, 1, 2, 2, 2, 1]])
+        else:
+            for component in sums:
+                gradients = torch.autograd.grad(component, variables, retain_graph=True)
+                if derivatives:
+                    force_rows.append(-gradients[0].detach().cpu().numpy().reshape(-1))
+                if stress:
+                    matrix = gradients[-1].detach().cpu().numpy() / atoms.get_volume()
+                    matrix = (matrix + matrix.T) / 2
+                    stress_rows.append(matrix[[0, 1, 2, 1, 0, 0], [0, 1, 2, 2, 2, 1]])
         if derivatives:
             result["forces"] = np.stack(force_rows, axis=1)
         if stress:
             result["stress"] = np.stack(stress_rows, axis=1)
     if any(not np.isfinite(row).all() for row in result.values()):
-        raise FloatingPointError("Shell design rows are nonfinite.")
+        raise FloatingPointError("Scalar moment design rows are nonfinite.")
     return result
+
+
+@torch.inference_mode(False)
+@torch.enable_grad()
+def shell_edge_derivatives(basis, atoms):
+    """Return site features, edges and per-edge derivatives for Basis.create.
+
+    Each site row depends only on its own edge displacements. Differentiating
+    the center sum with respect to edge e therefore retains its center row.
+    An explicit derivative request enables differentiation inside a caller's
+    no_grad or inference_mode block.
+    """
+    from .linear import _edge_output_derivatives
+
+    materialize_shell_basis(basis)
+    if len(atoms) == 0 or set(atoms.get_chemical_symbols()) - set(basis.elements):
+        raise ValueError("Scalar moment structures must be nonempty and use the configured species.")
+    device = basis._resolved["runtime"]["device"]
+    positions = torch.tensor(atoms.positions, dtype=torch.float64, device=device)
+    types = torch.tensor([basis.elements.index(s) for s in atoms.get_chemical_symbols()], device=device)
+    i, j, shifts = neighbor_list("ijS", atoms, basis.cutoff)
+    edges = torch.tensor(np.array([i, j]), dtype=torch.long, device=device)
+    cell = torch.tensor(atoms.cell.array, dtype=torch.float64, device=device)
+    displacement = positions[edges[1]] - positions[edges[0]] + torch.tensor(shifts, dtype=torch.float64, device=device) @ cell
+    if len(displacement) and bool((torch.linalg.vector_norm(displacement, dim=-1) == 0).any()):
+        raise ValueError("Coincident occurrences are invalid for shell angular factors.")
+    source = basis._descriptor
+    native_rows = source.backend == "native" and torch.device(device).type == "cpu"
+    displacement = displacement.detach().requires_grad_(not native_rows)
+    edge, density = source.geometry_values(displacement, types, edges, len(atoms))
+    support = {"centers": torch.arange(len(atoms), device=device),
+               "tag_edges": torch.empty((len(atoms), 0), dtype=torch.long, device=device)}
+    values = source(0, edge, density, support, normalized=False)
+    if native_rows:
+        edge_derivatives = density.new_zeros((len(displacement), values.shape[1], 3))
+        for selected, first, last, gradient in _batched_shell_gradients(
+                source, density, types, displacement, edges, False, False, edge_rows=True):
+            # Central-species design columns have disjoint edge support. Sum
+            # them onto the common descriptor axis while retaining edge centers.
+            edge_derivatives[first:last].index_add_(1, selected % values.shape[1],
+                                                    gradient.permute(1, 0, 2))
+    else:
+        edge_derivatives = _edge_output_derivatives(values, displacement).detach()
+    rows = values.detach().cpu().numpy()
+    if not np.isfinite(rows).all() or not bool(torch.isfinite(edge_derivatives).all()):
+        raise FloatingPointError("Scalar moment position derivatives are nonfinite.")
+    return rows, edges, edge_derivatives
 
 
 def fit_shell_model(model, frames, regularization, method, sklearn_params,
@@ -220,9 +521,21 @@ def fit_shell_model(model, frames, regularization, method, sklearn_params,
     nf = len(species) * len(basis.labels)
     width = nf + (len(species) if fit_E0 else 0)
     gram, rhs = np.zeros((width, width)), np.zeros(width)
-    blocks, nrows = [], 0
+    blocks, nrows, cache_hits = [], 0, 0
+    from .atomistic.cache.linear_regression import cached_linear_geometry_row
+    identity = _bytes({"source": "shell_linear_design_v1", "cutoff_A": basis.cutoff,
+        "species": species, "compiler": basis._shell_compiler_hash,
+        "forces": bool(weights[1]), "stress": bool(weights[2])})
     for atoms, composition in zip(frames, counts):
-        rows = shell_geometry(basis, atoms, bool(weights[1]), bool(weights[2]))
+        shapes = {"values": (len(atoms), len(basis.labels)), "energy": (nf,)}
+        if weights[1]:
+            shapes["forces"] = (3*len(atoms), nf)
+        if weights[2]:
+            shapes["stress"] = (6, nf)
+        rows, hit = cached_linear_geometry_row(atoms, identity, shapes,
+            lambda: shell_geometry(basis, atoms, bool(weights[1]), bool(weights[2])),
+            basis._construction["runtime"].get("cache", {}))
+        cache_hits += int(hit)
         for name, weight, key in zip(("energy", "forces", "stress"), weights, keys):
             if not weight:
                 continue
@@ -246,9 +559,10 @@ def fit_shell_model(model, frames, regularization, method, sklearn_params,
     else:
         beta, metadata = _fit_sklearn_design(blocks, method, sklearn_params, "species_then_compiler_coordinates_then_offsets")
     if beta.shape != (width,) or not np.isfinite(beta).all():
-        raise FloatingPointError("Invalid shell linear coefficients.")
+        raise FloatingPointError("Invalid scalar moment coefficients.")
     model.reference_energies = {s: offsets[s] + (float(beta[nf+k]) if fit_E0 else 0.) for k, s in enumerate(species)}
-    metadata.update(fit_E0=fit_E0, compiler_hash=basis._shell_compiled["self_hash"],
+    metadata.update(fit_E0=fit_E0, compiler_hash=basis._shell_compiler_hash,
+        geometry_cache={"hits": cache_hits, "computed": len(frames)-cache_hits},
         design_column_order="species_then_compiler_coordinates", weights=dict(zip(("energy", "forces", "stress"), weights)),
         coordinate_penalty_metric="euclidean_in_saved_compiler_coordinates")
     model._fitted = {"beta": beta[:nf], "fit_metadata": metadata}
@@ -265,10 +579,15 @@ class _ShellLinearCalculator(Calculator):
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):
         super().calculate(atoms, properties, system_changes)
         atoms = self.atoms
+        requested = set(properties or ("energy", "forces"))
+        if "stress" in requested and atoms.cell.rank != 3:
+            raise ValueError("Scalar moment linear stress requires a three-dimensional cell")
         beta = self.model._fitted["beta"]
-        rows = shell_geometry(self.model.basis, atoms, True, bool(atoms.cell.rank == 3), coefficients=beta)
+        rows = shell_geometry(self.model.basis, atoms, "forces" in requested, "stress" in requested, coefficients=beta)
         energy = float(rows["energy"][0]) + sum(self.model.reference_energies.get(s, 0) for s in atoms.get_chemical_symbols())
-        self.results = {"energy": energy, "free_energy": energy, "forces": rows["forces"].reshape(-1, 3)}
+        self.results = {"energy": energy, "free_energy": energy}
+        if "forces" in rows:
+            self.results["forces"] = rows["forces"].reshape(-1, 3)
         if "stress" in rows:
             self.results["stress"] = rows["stress"][:, 0]
 
@@ -282,9 +601,12 @@ def shell_calculator(model, device=None, evaluator=None):
     if evaluator is not None:
         runtime["evaluator"] = evaluator
     if runtime != model.basis._construction["runtime"]:
+        materialize_shell_basis(model.basis)
         construction = model.basis._construction
         basis = Basis.from_config(construction["basis"],
             representation=YE3TRepresentation.from_config(construction["representation"]), runtime=runtime)
+        _restore_saved_coefficient_request(basis, model.basis._resolved["request"])
+        bind_shell_runtime(basis, model.basis._shell_runtime_plan)
         selected = LinearModel(basis, reference_energies=model.reference_energies)
         selected._fitted = model._fitted
         model = selected
@@ -297,13 +619,19 @@ def write_shell_model(model, path):
     if not target.suffix:
         target = target.with_suffix(".ye3t.json")
     if not target.name.endswith(".ye3t.json"):
-        raise ValueError("Shell linear models use .ye3t.json files.")
+        raise ValueError("Scalar moment linear models use .ye3t.json files.")
     construction = deepcopy(model.basis._construction)
     construction["runtime"].pop("compiled_cache_dir", None)
-    payload = {"schema": "ye3t_methods_shell_linear_v1", "construction": construction,
+    if "cache" in construction["runtime"]:
+        construction["runtime"]["cache"].pop("directory", None)
+    execution = {"schema": "ye3t_compiler_scalar_execution_v1",
+        "request": model.basis._resolved["request"], "source_plan": model.basis._shell_runtime_plan}
+    execution["self_hash"] = _model_hash(execution)
+    payload = {"schema": ("ye3t_methods_shell_linear_v2" if model.basis.source == "shell_density"
+                          else "ye3t_methods_compiler_scalar_linear_v2"), "construction": construction,
         "resolution_sha256": model.basis._resolution.sha256,
-        "compiler_sha256": model.basis._shell_compiled["self_hash"],
-        "compiled_catalogue": model.basis._shell_compiled,
+        "compiler_sha256": execution["self_hash"],
+        "compiled_catalogue": execution,
         "coordinate_ids": [x.identity for x in model.labels],
         "beta": np.asarray(model._fitted["beta"]).tolist(),
         "reference_energies": model.reference_energies,
@@ -311,25 +639,51 @@ def write_shell_model(model, path):
     resolved_fit = payload["fit_metadata"].get("resolved_fit_config")
     if resolved_fit is not None:
         resolved_fit["construction"]["runtime"].pop("compiled_cache_dir", None)
+        if "cache" in resolved_fit["construction"]["runtime"]:
+            resolved_fit["construction"]["runtime"]["cache"].pop("directory", None)
         payload["fit_metadata"]["resolved_fit_config_sha256"] = hashlib.sha256(_bytes(resolved_fit)).hexdigest()
-    payload["self_hash"] = hashlib.sha256(_bytes(payload)).hexdigest()
+    payload["self_hash"] = _model_hash(payload)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(_bytes(payload) + b"\n")
+    with target.open("wb") as stream:
+        for chunk in _json_chunks(payload):
+            stream.write(chunk)
+        stream.write(b"\n")
     return target
 
 
 def read_shell_model(payload):
+    """Consume the reader-owned JSON payload after verifying its exact maps."""
     from .linear import Basis, LinearModel
 
     if set(payload) != {"schema", "construction", "resolution_sha256", "compiler_sha256", "compiled_catalogue",
                         "coordinate_ids", "beta", "reference_energies", "fit_metadata", "self_hash"}:
-        raise ValueError("Shell saved model has unsupported or missing fields.")
+        raise ValueError("Scalar moment saved model has unsupported or missing fields.")
     body = {k: v for k, v in payload.items() if k != "self_hash"}
-    if hashlib.sha256(_bytes(body)).hexdigest() != payload.get("self_hash"):
-        raise ValueError("Shell model hash mismatch.")
+    if _model_hash(body) != payload.get("self_hash"):
+        raise ValueError("Scalar moment model hash mismatch.")
+    if payload["compiled_catalogue"]["self_hash"] != payload["compiler_sha256"]:
+        raise ValueError("Scalar moment saved source, coordinates or compiler identity differs from canonical construction.")
+    runtime_saved = payload["schema"].endswith("_v2")
+    saved_request = deepcopy(payload["compiled_catalogue"]["request"])
+    execution = payload["compiled_catalogue"] if runtime_saved else None
+    saved_content = (None if runtime_saved else _catalogue_content_hash(payload["compiled_catalogue"]))
+    if runtime_saved and (execution.get("schema") != "ye3t_compiler_scalar_execution_v1" or
+            _model_hash({key: value for key, value in execution.items() if key != "self_hash"}) != execution["self_hash"]):
+        raise ValueError("Scalar moment execution differs from canonical construction.")
+    # LinearModel.read owns this decoded object. Release both references before
+    # reconstructing canonical sources, retaining the checked content digest.
+    del body
+    del payload["compiled_catalogue"]
     construction = deepcopy(payload["construction"])
+    version = "v2" if runtime_saved else "v1"
+    expected_schema = ("ye3t_methods_shell_linear_"+version
+        if construction["basis"]["tensor_product"]["kind"] == "shell_density"
+        else "ye3t_methods_compiler_scalar_linear_"+version)
+    if payload["schema"] != expected_schema:
+        raise ValueError("Saved scalar model schema differs from its physical source.")
     basis = Basis.from_config(construction["basis"],
         representation=YE3TRepresentation.from_config(construction["representation"]), runtime=construction["runtime"])
+    _restore_saved_coefficient_request(basis, saved_request)
     saved_resolution = basis.resolution.sha256
     # Verify the saved training/runtime identity before choosing portable CPU
     # inference. CUDA can be selected explicitly on the ASE calculator.
@@ -337,12 +691,25 @@ def read_shell_model(payload):
         construction["runtime"]["device"] = "cpu"
         basis = Basis.from_config(construction["basis"],
             representation=YE3TRepresentation.from_config(construction["representation"]), runtime=construction["runtime"])
-    materialize_shell_basis(basis)
+        _restore_saved_coefficient_request(basis, saved_request)
+    if runtime_saved:
+        if _bytes(execution["request"]) != _bytes(basis._resolved["request"]):
+            raise ValueError("Scalar moment execution request differs from canonical construction.")
+        expected = {label["coordinate_id"]: label for record in basis.catalogue.counts()["selected_records"]
+                    for label in couplings.count(record["request"])["labels"]}
+        inventory = [row for schedule in execution["source_plan"]["schedules"] for row in schedule["inventory"]]
+        if (len(inventory) != len(expected) or
+                {row["label"]["coordinate_id"] for row in inventory} != set(expected) or
+                any(row["label"]["coordinate_id"] not in expected or
+                _bytes(row["label"]) != _bytes(expected[row["label"]["coordinate_id"]]) for row in inventory)):
+            raise ValueError("Scalar moment execution labels differ from canonical construction.")
+        bind_shell_runtime(basis, execution["source_plan"])
+    else:
+        materialize_shell_basis(basis, catalogue=True)
     if (saved_resolution != payload["resolution_sha256"]
-            or basis._shell_compiled["self_hash"] != payload["compiler_sha256"]
-            or _bytes(basis._shell_compiled) != _bytes(payload["compiled_catalogue"])
+            or (not runtime_saved and _catalogue_content_hash(basis._shell_compiled) != saved_content)
             or [x.identity for x in basis.labels] != payload["coordinate_ids"]):
-        raise ValueError("Shell saved source, coordinates or compiler identity differs from canonical construction.")
+        raise ValueError("Scalar moment saved source, coordinates or compiler identity differs from canonical construction.")
     beta = np.asarray(payload["beta"], dtype=float)
     offsets = payload["reference_energies"]
     if (beta.shape != (len(basis.elements)*len(basis.labels),) or not np.isfinite(beta).all()
@@ -351,3 +718,29 @@ def read_shell_model(payload):
     model = LinearModel(basis, reference_energies=offsets)
     model._fitted = {"beta": beta, "fit_metadata": deepcopy(payload["fit_metadata"])}
     return model
+
+
+def _restore_saved_coefficient_request(basis, saved_request):
+    """Retain a stored copy convention while checking the complete source request."""
+    current = basis._resolved["request"]
+    if _bytes(current) == _bytes(saved_request):
+        return
+    if basis.source != "shell_density":
+        raise ValueError("Saved scalar request differs from canonical construction.")
+    # Only the explicitly stored angular convention may differ from the new
+    # default. Every physical/source/selection field must still match.
+    catalogue = deepcopy(current["catalogue"])
+    historical = saved_request.get("catalogue", {})
+    if "angular_basis_backend" in historical:
+        catalogue["angular_basis_backend"] = historical["angular_basis_backend"]
+    else:
+        catalogue.pop("angular_basis_backend", None)
+    request = couplings.tagged_cauchy_carriers_request(catalogue=catalogue, species=basis.elements)
+    if _bytes(request) != _bytes(saved_request):
+        raise ValueError("Saved scalar request differs from canonical construction.")
+    report = couplings.count(request)
+    resolved = dict(basis._resolved, request=request)
+    encoded = _bytes(resolved)
+    basis._resolved = resolved
+    basis._resolution = BasisResolution(encoded.decode(), hashlib.sha256(encoded).hexdigest())
+    basis._catalogue = CoupledFactorCataloguePreview(report)

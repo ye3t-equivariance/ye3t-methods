@@ -13,6 +13,7 @@ from ye3t.execution_plan import (
     YE3TExecutionPlan,
     YE3T_SOURCE_ASSEMBLY_SCHEMA,
     YE3TCarrierLayout,
+    YE3T_O3_REAL_TESSERAL_CONVENTION,
 )
 from ye3t.runtime import (
     YE3TFactorizedAngularModule,
@@ -543,6 +544,30 @@ class YE3TCompiledSourceEvaluator(torch.nn.Module):
             == "ye3t_hierarchical_repeated_angular_blocks_v1"
         )
         self.backend = str(backend)
+        self.typed_factorized = self.instruction.opcode == "typed_joint_factorized"
+        if self.typed_factorized:
+            from ye3t.couplings import bind_typed_factorized_execution_plan_torch
+            from ye3t.couplings.factorized_typed import YE3TFactorizedTorchRuntime
+
+            if self.backend not in {"auto", "reference", "torch", "pytorch"}:
+                raise ValueError("typed factor execution supports backend auto, reference or torch")
+            if channel_mixing:
+                raise ValueError("typed factor execution keeps independent compiler copies; mix channels after evaluation")
+            self.register_buffer("_typed_device", torch.empty(0,
+                dtype=dtype or (torch.float64 if self.output_layout.key.convention_id ==
+                    YE3T_O3_REAL_TESSERAL_CONVENTION else torch.complex128), device=device), persistent=False)
+            if _shared_source_analysis is None:
+                self.source_analysis = bind_typed_factorized_execution_plan_torch(
+                    execution_plan, dtype=self._typed_device.dtype, device=self._typed_device.device)
+            else:
+                if (not isinstance(_shared_source_analysis, YE3TFactorizedTorchRuntime)
+                        or not isinstance(_shared_source_analysis.coupler, dict)
+                        or _shared_source_analysis.coupler["hash"] != self.instruction.metadata["table_hash"]
+                        or _shared_source_analysis.dtype != self._typed_device.dtype
+                        or _shared_source_analysis.device != self._typed_device.device):
+                    raise ValueError("shared typed factor runtime must match the compiled table, dtype and device")
+                self.source_analysis = _shared_source_analysis
+            return
         if (self.factorized or self.hierarchical) and bool(channel_mixing):
             raise ValueError(
                 "channel_mixing currently requires a dense source-analysis plan"
@@ -593,6 +618,17 @@ class YE3TCompiledSourceEvaluator(torch.nn.Module):
                 strict=strict,
             )
 
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        if self.typed_factorized and (
+            self.source_analysis.dtype != self._typed_device.dtype
+            or self.source_analysis.device != self._typed_device.device
+        ):
+            from ye3t.couplings import bind_typed_factorized_execution_plan_torch
+            self.source_analysis = bind_typed_factorized_execution_plan_torch(
+                self.execution_plan, dtype=self._typed_device.dtype, device=self._typed_device.device)
+        return self
+
     @property
     def output_dimension(self):
         return _instruction_output_dimension(
@@ -601,6 +637,8 @@ class YE3TCompiledSourceEvaluator(torch.nn.Module):
         )
 
     def forward(self, source):
+        if self.typed_factorized:
+            return self.source_analysis.evaluate(source).flatten(start_dim=-3)
         if self.hierarchical:
             block_inputs = (
                 tuple(source)
@@ -627,15 +665,20 @@ class YE3TCompiledSourceEvaluator(torch.nn.Module):
         )
 
     def runtime_report(self):
-        if self.factorized:
+        if self.typed_factorized:
+            report = {"opcode": self.instruction.opcode, "backend": "torch_factorized",
+                      "source_neutral": True, "dense_coefficients_materialized": False,
+                      "dtype": str(self._typed_device.dtype), "device": str(self._typed_device.device),
+                      "convention_id": self.output_layout.key.convention_id}
+        elif self.factorized:
             report = dict(self.source_analysis.runtime_report())
             report["opcode"] = str(self.instruction.opcode)
         else:
             report = dict(self.source_analysis.runtime_report())
         report.update(
             {
-                "application_owner": "ye3t-ace",
-                "source_materialization_owner": "ye3t-ace",
+                "application_owner": "ye3t-methods",
+                "source_materialization_owner": "ye3t-methods",
                 "coupling_plan_owner": "ye3t",
                 "logical_output_axes": (
                     "channel_or_multiplicity",
@@ -689,6 +732,9 @@ class YE3TCompiledLinearReadout(torch.nn.Module):
         self.last_linear_readout_backend = None
 
     def forward(self, source):
+        if self.source_evaluator.typed_factorized:
+            self.last_linear_readout_backend = "torch_factorized_readout"
+            return self.source_evaluator(source) @ self.weight + self.bias
         output = self.source_evaluator.source_analysis.linear_readout(
             source,
             self.weight,

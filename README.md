@@ -53,7 +53,7 @@ config = {
         "parent": {"young_lambda": "(N)", "L": 0, "parity": "even"},
         "factorization": "cauchy", "subspace": "full",
         "uncoupled_factor_inputs": {
-            "eta_count_per_rank": {1: 4, 2: 4, 3: 3, 4: 3, 5: 2, 6: 2, 7: 2, 8: 2},
+            "eta_max_per_rank": {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8},
             "l_max_per_rank": {1: 0, 2: 2, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
         },
         "intermediates": {
@@ -102,6 +102,12 @@ The same seven-section config is used for descriptors and linear models.
 Change the species, radial source, cutoff and catalogue in the config for a
 new system. [All runnable examples](examples/README.md) use installed packages
 and expose their scientific inputs and output locations.
+
+`eta_max_per_rank` limits distinct non-angular identities within a product;
+setting it to the rank leaves every equality pattern available. Actual radial
+and chemical choices remain in the physical basis configuration. See the
+[standardized fitting guide](docs/linear_standardization.rst) for coefficient-free
+inspection, training-normalized ridge and saved-model use.
 
 ### Tagged and supplied factors
 
@@ -381,6 +387,12 @@ the [paper-model guide](docs/paper_models.rst) identifies the bundled
 artifacts and their validation inputs.
 
 ## Tests
+
+For supplied multispecies extxyz files, the
+[five-species linear quickstart](examples/quickstart/README.md) covers selected
+rank-1--8 tagged features and shifted-Jacobi ordinary density, with CPU YE3T
+LAMMPS export. The example keeps low-rank chemistry exhaustive and selects
+high-rank chemical patterns through the shared compiler.
 
 Install the `dev` extra to run the Python suite:
 

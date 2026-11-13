@@ -2,7 +2,7 @@
 
 An occurrence is a directed edge including its integer periodic image. Tags
 are ordered distinct occurrences, not distinct base atom IDs. The density
-context remains inclusive. Pair indices are decoded from center CSR offsets
+context is supplied by the compiler schedule. Pair indices are decoded from center CSR offsets
 one chunk at a time; no quadratic pair catalogue is retained.
 """
 
@@ -45,9 +45,40 @@ class _TaggedCauchyPolynomialSchedule(torch.nn.Module):
             raise ValueError("tagged polynomial backend must explicitly be native or reference")
         self.tag_count = int(schedule["tag_count"])
         self.support_tag_count = int(schedule.get("support_tag_count", self.tag_count))
+        self.density_context = schedule.get("density_context", "inclusive")
+        if self.density_context not in {"inclusive", "motif_excluded"}:
+            raise ValueError("Unknown compiled density_context")
         if self.support_tag_count < 0 or self.support_tag_count > self.tag_count:
             raise ValueError("tagged source schedule has an invalid physical support tag count")
         self.inventory = tuple(schedule["inventory"])
+        if str(execution) not in {"auto", "joint_polynomial", "role_factorized", "role_factorized_indexed"}:
+            raise ValueError("unknown tagged source execution policy")
+        if str(accumulation_dtype) not in {"input", "float64"}:
+            raise ValueError("source accumulation dtype must be input or float64")
+        self.factorized = None
+        if schedule.get("schema") in {"ye3t_factorized_shell_catalogue_schedule_v1",
+                                     "ye3t_factorized_carrier_catalogue_schedule_v1"}:
+            from ye3t.runtime.factorized_polynomial import _FactorizedPolynomialRuntime
+            self.factorized = _FactorizedPolynomialRuntime(schedule, dtype=dtype, backend=backend)
+            offsets = [0]
+            for channel in schedule["channels"]:
+                offsets.append(offsets[-1]+2*int(channel["l"])+1)
+            coordinates = schedule["input_coordinates"]
+            if (len(coordinates) != schedule["input_dimension"] or any(
+                    not 0 <= channel < len(schedule["channels"]) or not 0 <= role <= self.support_tag_count
+                    or not 0 <= magnetic < 2*int(schedule["channels"][channel]["l"])+1
+                    for channel, role, magnetic in coordinates)):
+                raise ValueError("Factored source has invalid physical channel/role bindings")
+            self.register_buffer("input_roles", torch.tensor([row[1] for row in coordinates], dtype=torch.long), persistent=False)
+            self.register_buffer("input_components", torch.tensor(
+                [offsets[channel]+magnetic for channel, _, magnetic in coordinates], dtype=torch.long))
+            self._factored_identity_input = (self.support_tag_count == 0 and
+                [offsets[channel]+magnetic for channel, _, magnetic in coordinates] == list(range(offsets[-1])))
+            self.accumulation_dtype = str(accumulation_dtype)
+            self.last_execution = "unexecuted"
+            return
+        if self.density_context != "inclusive":
+            raise ValueError("motif_excluded evaluation requires the shared normalized retained-source schedule")
         self._buffer_names = ("term_offsets", "term_components", "term_exponents", "output_offsets",
                               "coefficient_terms", "coefficient_outputs", "coefficient_values")
         for name in self._buffer_names:
@@ -66,13 +97,13 @@ class _TaggedCauchyPolynomialSchedule(torch.nn.Module):
         if self.accumulation_dtype not in {"input", "float64"}:
             raise ValueError("source accumulation dtype must be input or float64")
         self.last_execution = "unexecuted"
-        if self.execution not in {"joint_polynomial", "role_factorized", "role_factorized_indexed"}:
+        if self.execution not in {"auto", "joint_polynomial", "role_factorized", "role_factorized_indexed"}:
             raise ValueError("unknown tagged source execution policy")
-        if self.support_tag_count != self.tag_count and self.execution != "joint_polynomial":
+        if self.support_tag_count != self.tag_count and self.execution not in {"auto", "joint_polynomial"}:
             raise ValueError("edge-marginal sources require the compiled joint polynomial execution")
         self.factor_schedule = None
         if (self.tag_count == 2 and self.support_tag_count == 2
-                and self.execution in {"role_factorized", "role_factorized_indexed"}):
+                and self.execution in {"auto", "role_factorized", "role_factorized_indexed"}):
             self.factor_schedule = execution_plan if execution_plan is not None else compile_coupling({
                 "kind": "tagged_cauchy_carrier_execution", "execution": "role_factorized", "source_schedule": schedule})
             body = {key: value for key, value in self.factor_schedule.items() if key != "self_hash"}
@@ -150,7 +181,7 @@ class _TaggedCauchyPolynomialSchedule(torch.nn.Module):
         return sparse_bilinear_forward(left.contiguous(), right.contiguous(), table,
             prefer_triton=self.backend == "native", strict=self.backend == "native", indices_certified=True)
 
-    def _role_factorized(self, edge_values, density_values, support):
+    def _role_factorized(self, edge_values, density_values, support, execution=None):
         if "factor_maps" not in support:
             # Immutable periodic occurrence indices only; every density below
             # remains the full inclusive root density, never a chunk-local sum.
@@ -162,7 +193,8 @@ class _TaggedCauchyPolynomialSchedule(torch.nn.Module):
         edges, inverse, centers, edge_centers = support["factor_maps"]
         density = self._polynomial("density", density_values.index_select(0, centers))
         edge = self._bilinear("edge", edge_values.index_select(0, edges), density.index_select(0, edge_centers))
-        if self.execution == "role_factorized_indexed" and self.backend == "native":
+        execution = self.execution if execution is None else execution
+        if execution == "role_factorized_indexed" and self.backend == "native":
             if "factor_left_incidence" not in support:
                 counts = torch.bincount(inverse, minlength=len(edges))
                 pointers = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
@@ -175,13 +207,53 @@ class _TaggedCauchyPolynomialSchedule(torch.nn.Module):
         return self._bilinear("pair", edge.index_select(0, inverse),
             edge_values.index_select(0, support["tag_edges"][:, 1]))
 
+    def _background_rows(self, edge_values, density_values, support):
+        """Apply the compiled background choice to distinct physical occurrences.
+
+        The cached inclusive sum is evaluated at full host range. Retained tags
+        and optional additional motif vertices in excluded_edges are removed
+        once. Negative entries denote motif vertices outside the root neighbor
+        set. Edge indices retain periodic-image identity; base atom IDs do not
+        determine this subtraction. V5 Expert Formulation equation15.
+        """
+        density = density_values.index_select(0, support["centers"])
+        if self.density_context == "inclusive":
+            return density
+        edges = support["tag_edges"]
+        if "excluded_edges" in support:
+            edges = torch.cat((edges, support["excluded_edges"]), dim=1)
+        if not edges.numel() or not len(edge_values):
+            return density
+        ordered = edges.sort(dim=1).values
+        unique = torch.cat((torch.ones_like(ordered[:, :1], dtype=torch.bool),
+                            ordered[:, 1:] != ordered[:, :-1]), dim=1) & (ordered >= 0)
+        values = edge_values.index_select(0, ordered.clamp_min(0).reshape(-1)).reshape(
+            len(ordered), ordered.shape[1], edge_values.shape[-1])
+        return density-(values*unique[..., None]).sum(dim=1)
+
     def forward(self, edge_values, density_values, support):
+        if self.factorized is not None:
+            self.last_execution = self.factorized.execution_name
+            if self._factored_identity_input:
+                values = self._background_rows(edge_values, density_values, support)
+            else:
+                roles = [edge_values.index_select(0, support["tag_edges"][:, role])
+                         for role in range(self.support_tag_count)]
+                roles.append(self._background_rows(edge_values, density_values, support))
+                values = torch.stack(roles, dim=1)[:, self.input_roles, self.input_components]
+            if self.accumulation_dtype == "float64":
+                values = values.double()
+            return self.factorized(values).to(density_values.dtype)
         output_dtype = edge_values.dtype
+        execution = self.execution
+        if execution == "auto":
+            execution = ("role_factorized_indexed" if self.backend == "native" and edge_values.is_cuda
+                         and self.tag_count == self.support_tag_count == 2 else "joint_polynomial")
         if self.accumulation_dtype == "float64":
             edge_values, density_values = edge_values.double(), density_values.double()
-        if self.tag_count == 2 and self.execution in {"role_factorized", "role_factorized_indexed"}:
-            result = self._role_factorized(edge_values, density_values, support)
-            self.last_execution = ("native_density_and_triton_indexed_segmented_pair" if self.execution == "role_factorized_indexed"
+        if self.tag_count == 2 and execution in {"role_factorized", "role_factorized_indexed"}:
+            result = self._role_factorized(edge_values, density_values, support, execution=execution)
+            self.last_execution = ("native_density_and_triton_indexed_segmented_pair" if execution == "role_factorized_indexed"
                 else "native_density_polynomial_and_triton_bilinear") if self.backend == "native" else "reference_role_factorized"
             if self.backend == "native" and torch.are_deterministic_algorithms_enabled():
                 self.last_execution += "_deterministic_product_rule"
@@ -341,7 +413,7 @@ class _TaggedCauchyOccurrenceSource(torch.nn.Module):
             l, q = int(channel["l"]), int(channel["radial_channel"])
             if l not in angular:
                 angular[l] = LiftedCauchyPolynomialSource._compiler_ordered_regular_solid(
-                    l, geometry)[0]
+                    l, geometry, with_derivatives=False)[0]
             family = channel["source_family_id"]
             key = (family, l)
             plan = (source_family_plans or {}).get(family)
@@ -381,6 +453,32 @@ class _TaggedCauchyOccurrenceSource(torch.nn.Module):
         edge_values = self.primitive_values(displacements, atom_types[edge_index[0]], atom_types[edge_index[1]])
         density = edge_values.new_zeros((int(atom_count), edge_values.shape[1])).index_add(0, edge_index[0], edge_values)
         return edge_values, density
+
+
+    def edge_factor_derivatives(self, displacements, atom_types, edge_index, atom_count):
+        """Cartesian derivatives of pointwise physical factors, [edge, factor, xyz].
+
+        Each edge output of geometry_values depends only on that edge's
+        displacement. Three forward-mode directions therefore recover its full
+        Jacobian without an edge-by-edge Jacobian or repeated reverse passes
+        per descriptor. The density sum is differentiated later by the caller.
+        Warm fixed radial transforms outside torch.func to keep transformed
+        tensors out of the persistent cache. Source and coupling values are
+        unchanged. This helper is used by linear design-row construction.
+        """
+        def evaluate(value):
+            return self.geometry_values(value, atom_types, edge_index, atom_count)[0]
+
+        values = evaluate(displacements)
+        if not len(displacements):
+            return values.new_zeros((*values.shape, 3))
+        derivatives = []
+        for axis in range(3):
+            direction = torch.zeros_like(displacements)
+            direction[:, axis] = 1
+            _, derivative = torch.func.jvp(evaluate, (displacements,), (direction,))
+            derivatives.append(derivative)
+        return torch.stack(derivatives, dim=-1)
 
     def forward(self, tag_count, edge_values, density_values, support, *, normalized=True):
         key = str(int(tag_count))

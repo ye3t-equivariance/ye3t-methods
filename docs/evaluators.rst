@@ -15,8 +15,13 @@ validated default neighbor route. Select ``neighbors="ase"`` or
 the optional ``neighbors`` extra. With ``evaluator="auto"``, an explicit
 neighbor choice selects ``native_cpu`` for a compatible density or standalone
 tagged model. An unsupported native export or missing native library raises an
-error. For a configured PACE density model, ``Basis.create`` uses ordered
-Torch descriptor rows independently of ``runtime.evaluator``. A config that
+error. For a configured PACE density model, ``Basis.create`` and scalar fitting
+use Torch orchestration. With ``runtime.evaluator="auto"`` or ``"native_cpu"``,
+the source selects the existing ``auto`` dispatch: native angular tables are
+used when available, while PACE radial values and spline derivatives use
+PyTorch. An explicit ``torch`` or ``reference`` request selects Torch sources.
+The density fitting quickstart prints the source runtime report.
+The standalone C++ ASE calculator is selected separately. A config that
 selects ``native_cpu`` uses strict YACE export for its fitted model when
 ``evaluator="auto"`` is requested, while ``evaluator="torch"`` remains an
 explicit comparison route. A config that selects ``torch`` keeps that choice
@@ -55,7 +60,7 @@ Construct a basis once, then pass each new ASE object to it:
    other_features = basis.create(other_atoms)
    arrays = basis.create_many([atoms, other_atoms])
 
-Scalar tagged image bases also expose analytic position derivatives:
+Every per-atom basis family also exposes position derivatives:
 
 .. code-block:: python
 
@@ -63,23 +68,35 @@ Scalar tagged image bases also expose analytic position derivatives:
    features, summed_gradient = basis.create(atoms, derivatives="summed")
    force_design = -summed_gradient.reshape(len(basis.labels), -1).T
 
-The derivative axes are ``[center, feature, displaced_atom, xyz]`` and the
-values are positive derivatives ``dB/dR`` at fixed cell, in descriptor units
-per Angstrom. A force uses the negative energy derivative. The default is
-``derivatives=False``. Requesting derivatives uses the analytic product-rule
-path; the dense returned array requires memory proportional to the square of
-the atom count. Other basis families currently reject this per-center derivative
-option. Their existing energy/force fitting and calculator interfaces remain
-available.
+The values are positive derivatives ``dB/dR`` at fixed cell, in descriptor
+units per Angstrom; a force uses the negative energy derivative. Scalar bases
+use the axes ``[center, feature, displaced_atom, xyz]``. Bases with ``L > 0``
+insert the real-tesseral component after the feature axis:
+``[center, multiplet, m, displaced_atom, xyz]``. The default is
+``derivatives=False``. The dense returned array requires memory proportional
+to the square of the atom count.
 
 ``"summed"`` returns derivatives of the descriptor sum over centers, with
-axes ``[feature, displaced_atom, xyz]``. Its output uses memory proportional
-to the atom count. This matches the distinction between summed fitting rows
-and per-center analysis in LAMMPS
+axes ``[feature, displaced_atom, xyz]`` (``[multiplet, m, displaced_atom,
+xyz]`` for ``L > 0``). Its output uses memory proportional to the atom count.
+This matches the distinction between summed fitting rows and per-center
+analysis in LAMMPS
 `compute pace <https://docs.lammps.org/compute_pace.html>`_'s ``dgradflag``. For
 species-dependent readouts, ``LinearModel.fit`` constructs separate rows for
 each central species. The portable Ni paper bases support summed derivatives;
 their per-center derivative array is not exposed.
+
+Each center's row depends only on that center's neighbor occurrences, so every
+family first forms the derivative of each center row with respect to each
+occurrence displacement ``x_e = R_neighbor - R_center + shift @ cell`` and
+then places it on the two endpoint atoms. Scalar tagged image bases use the
+analytic product-rule evaluator. Ordinary density (single species, several
+species with central-species blocks, and ``L > 0`` multiplets), shell-density
+and tagged carrier bases differentiate their own evaluator with respect to the
+occurrence displacements in batched reverse passes. Combined bases concatenate
+their components in label order. Factor-input families (``explicit_phi``,
+``ordered_role_cauchy``) keep their ``create_cluster`` and ``create_factors``
+interfaces.
 
 The first descriptor call can load compiler data and prepare native tables.
 Timing subsequent calls on the same basis measures evaluation separately.
@@ -417,3 +434,25 @@ Li model and its step-zero reference. ``LinearModel.read`` accepts ordinary
 for a saved YACE file. The paper's composite tagged schema likewise uses its
 dedicated native adapter. Compact density, tagged, and Phi models fitted through
 ``LinearModel`` use the Torch ASE routes above.
+
+Compiled factor evaluation
+--------------------------
+
+``YE3TCompiledSourceEvaluator`` in ``ye3t_methods.atomistic.execution_plan``
+accepts the core compiler's ``typed_joint_factorized`` execution plan.
+It binds the shared normalized runtime once per device and precision and
+accepts ordered complete Condon--Shortley factor multiplets. Logical outputs
+retain independent-copy, tableau and magnetic axes. ``runtime_report()`` shows
+``torch_factorized`` dispatch; the existing compiled linear readout and saved
+execution-plan workflow use the same evaluator. Empty batches preserve zero
+derivatives. Physical source adapters must still establish their evaluated
+binding and actual symmetry action; this factor interface does not infer
+those from factor rank or construction labels.
+
+The same evaluator also accepts the core ``shared_permutation_factors``
+request after execution-plan lowering. Its default real convention selects
+float64 and keeps real coefficient storage; complex Condon--Shortley is an
+explicit core convention. Independent copies retain all tableau/magnetic
+components. Existing saved-plan and linear-readout interfaces apply. Physical
+motif evaluation is a separate adapter qualification, not inferred from this
+source-neutral factor interface.

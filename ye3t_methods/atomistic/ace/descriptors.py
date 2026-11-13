@@ -6531,8 +6531,8 @@ class YE3TDescriptors:
                     catalogue=tagged_cauchy_payload["catalogue"], species=canonical_elements)
                 supplied_artifact = tagged_cauchy_payload.pop("compiled_artifact", None)
                 compiler_validation = tagged_cauchy_payload.get("compiler_validation", "full")
-                if compiler_validation not in {"full", "certificate"}:
-                    raise ValueError("compiler_validation must be full or certificate.")
+                if compiler_validation not in {"full", "certificate", "integrity"}:
+                    raise ValueError("compiler_validation must be full or certificate or integrity.")
                 cache_dir = tagged_cauchy_payload.get("compiled_cache_dir")
                 cache_path = None if cache_dir is None else Path(cache_dir)/(
                     request["request_hash"]+".json")
@@ -6543,24 +6543,25 @@ class YE3TDescriptors:
                                         if isinstance(supplied_artifact, CompiledTaggedCauchyImage)
                                         else supplied_artifact)
                     compiled = CompiledTaggedCauchyImage.from_dict(
-                        artifact_payload, compiler_validation="full")
+                        artifact_payload, compiler_validation=compiler_validation)
                     if compiled.plan.report.request["request_hash"] != request["request_hash"]:
                         raise ValueError("Supplied Cauchy artifact request differs from the basis catalogue.")
                     preflight = compiled.plan.report
                 elif cache_path is not None and cache_path.exists():
                     from ye3t.couplings import CompiledTaggedCauchyImage
+                    # This fresh file-decoded tree has no external owner.
                     compiled = CompiledTaggedCauchyImage.from_dict(json.loads(cache_path.read_text()),
-                        compiler_validation=compiler_validation)
+                        compiler_validation=compiler_validation, _consume=True)
                     if compiled.plan.report.request["request_hash"] != request["request_hash"]:
                         raise ValueError("General tagged compiler cache request mismatch.")
                     preflight = compiled.plan.report
                 else:
                     preflight = count_coupling(request)
                     compiled = compile_coupling(plan_coupling(preflight))
-                    # A new cache entry always receives the full independent
-                    # replay; certificate mode applies only to subsequent loads.
+                    # Construction supplies the physical image. Apply the
+                    # selected loading checks before writing its cache entry.
                     from ye3t.couplings import CompiledTaggedCauchyImage
-                    compiled.validate()
+                    compiled.validate(compiler_validation=compiler_validation)
                     if cache_path is not None:
                         import tempfile
                         cache_path.parent.mkdir(parents=True, exist_ok=True)

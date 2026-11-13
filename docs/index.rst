@@ -27,6 +27,7 @@ examples.
 
    quickstart
    ase_workflows
+   linear_standardization
    evaluators
    scikit_linear_fit
    paper_models

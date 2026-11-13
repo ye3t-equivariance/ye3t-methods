@@ -25,7 +25,7 @@ config = {
         'parent': {'young_lambda': '(N)', 'L': 3, 'parity': 'odd'},
         'factorization': 'cauchy',
         'subspace': 'full',
-        'uncoupled_factor_inputs': {'eta_count_per_rank': {1: 3, 2: 2, 3: 2, 4: 2}, 'l_max_per_rank': {1: 3, 2: 3, 3: 2, 4: 2}},
+        'uncoupled_factor_inputs': {'eta_max_per_rank': {1: 1, 2: 2, 3: 3, 4: 4}, 'l_max_per_rank': {1: 3, 2: 3, 3: 2, 4: 2}},
         'intermediates': {'young_kappa': 'all_valid', 'block_rotation': {'policy': 'all_valid'}},
     },
     'basis': {

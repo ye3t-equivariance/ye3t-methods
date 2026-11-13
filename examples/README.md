@@ -7,17 +7,32 @@ under `quickstart/fixtures`; paper examples also use the supplied publication
 models and dataset snapshot. Outputs default to `~/ye3t-workflows`. Set `YE3T_WORKFLOW_ROOT` or edit the
 visible output paths in `config["metadata"]` to choose another location.
 
-The common workflow is:
+The standardized workflow is:
 
 ```python
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation,
                           runtime=config["runtime"])
+print(basis.catalogue.counts())  # Compiler preview; no coefficients are built.
 descriptors = basis.create(atoms)
 model = LinearModel(basis).fit(structures, config=config)
 ```
 
+`representation.uncoupled_factor_inputs.eta_max_per_rank` limits the number of
+distinct non-angular primitive identities in each product, up to its rank.
+The physical chemical/radial choices remain in `basis`. Current density,
+tagged and shell ridge quickstarts select a training-normalized coefficient
+penalty and stream regression statistics. See
+[the standardized fitting guide](../docs/linear_standardization.rst) for
+configuration, cache reuse and deployment details.
+
 ## Descriptors
+
+For your own multispecies extxyz data, use the fully editable
+[H/C/O/S/K fitting example](quickstart/multispecies_tagged_fit.py) and
+[instructions](quickstart/README.md). It selects high-rank chemistry before
+compilation, saves an ASE model and exports the CPU YE3T LAMMPS format.
+An accompanying synthetic fixture tests installation without reference data.
 
 | Example | Inputs and output |
 | --- | --- |
@@ -39,18 +54,22 @@ Reuse a basis directly with `basis.create(other_atoms)` or
 `basis.create_many([atoms, other_atoms])`. The tagged quickstart's explicit
 `runtime.evaluator="native_cpu"` evaluates radial/angular sources and the compiled
 features in C++, with the configured neighbor builder. Its first call prepares
-the native evaluator; later calls reuse it. Scalar tagged image bases also
-support `values, jacobian = basis.create(atoms, derivatives=True)`; the default
-returns only values. Jacobian axes are `[center, feature, displaced_atom, xyz]`.
-The optional Jacobian uses the analytic product-rule path with Torch sources
-and native polynomial evaluation. It can be large for large atom counts.
+the native evaluator; later calls reuse it. Every per-atom basis also supports
+`values, jacobian = basis.create(atoms, derivatives=True)`; the default
+returns only values. Scalar Jacobian axes are
+`[center, feature, displaced_atom, xyz]`; `L>0` bases add the `m` axis after
+the feature axis. Scalar tagged bases use the analytic product-rule path with
+Torch sources and native polynomial evaluation. The dense Jacobian can be
+large for large atom counts; `derivatives="summed"` returns the derivative of
+the sum over centers.
 
 For repeated tagged fits, `runtime.cache.mode="auto"` also reuses target-free
 energy, force and stress rows. Changing fit weights, targets or the solver
 does not require evaluating those rows again. Geometry, source and compiler
 identities are checked before reuse. `cache.mode="off"` recomputes them.
-The cache is under `~/.cache/ye3t/applications` by default; set
-`YE3T_ACE_CACHE_DIR` to choose its location separately from model outputs.
+The cache is under `~/.cache/ye3t/applications` by default. `YE3T_CACHE_DIR`
+selects the shared root for abstract coefficients and application caches;
+`YE3T_ACE_CACHE_DIR` can override the application directory separately.
 
 The [large tagged fit](long/tagged_fit_large.py) uses 691 independent features,
 including more radial channels at high ranks and the rank-four `(2,2,2,2)`
@@ -70,8 +89,8 @@ development run; its JSON model is approximately 256 MiB. Start with the
 | [Tagged fit](quickstart/tagged_fit.py) | Fit the full tagged example catalogue, save/reload and use an ASE calculator. |
 | [Combined fit](quickstart/combined_density_tagged_fit.py) | One fit and archive for the density and tagged sources together. |
 | [Shell-density fit](quickstart/shell_density_fit.py) | Shell-role construction with internal joint couplings and scalar energy output. |
-| [LASSO and ARD](quickstart/sklearn_fit.py) | Alternative fitters and ARD uncertainty; requires the `fit` extra. |
-| [Saved tagged export](quickstart/saved_ase_export.py) | Run after `tagged_fit.py`; writes a LAMMPS model, AUTO input and atomic data. |
+| [LASSO, ARD and supplied Ridge](quickstart/sklearn_fit.py) | Built-in alternatives, ARD uncertainty and an attached scikit-learn estimator; requires the `fit` extra. |
+| [Saved tagged export](quickstart/saved_ase_export.py) | Run after `tagged_fit.py`; writes a LAMMPS model, direct-policy input and atomic data. |
 | [Vector property](quickstart/per_atom_vector_to_lammps.py) | Fit analytic Cu vector labels and prepare `compute ye3t/property/atom`. |
 | [Saved paper model](quickstart/paper_ni_portable_ase.py) | Evaluate the complete Ni-127 potential and its descriptors. |
 | [Paper Ni-60 models](quickstart/paper_ni_60.py) | Both saved density/tagged fits in native ASE, plus the exact 60 tagged-model descriptor columns on two structure sizes. |
@@ -90,7 +109,7 @@ python examples/quickstart/tagged_fit.py
 python examples/quickstart/saved_ase_export.py
 ```
 
-The exported `in.ye3t` uses the tagged AUTO evaluator and the accompanying
+The exported `in.ye3t` uses the tagged direct evaluator and the accompanying
 JSON model includes its execution plans. Running that input requires a LAMMPS
 installation with ML-YE3T. The vector example prepares a per-atom property
 compute; its vector predictions are an observable, so its LAMMPS input uses

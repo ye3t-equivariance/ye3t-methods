@@ -197,6 +197,8 @@ class TaggedCauchyCPUEvaluator {
   std::vector<std::int64_t> species_live_moment_offsets_;
   std::vector<int> species_live_moments_;
   std::vector<int> species_live_moment_nodes_;
+  // Additional moments needed only when every descriptor column is requested.
+  std::vector<std::vector<int>> descriptor_missing_moments_;
 
   // V3 compiler-emitted division-free reverse schedule, flattened and
   // readout-folded at construction time just like the forward terms.

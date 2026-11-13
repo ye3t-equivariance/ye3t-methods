@@ -79,11 +79,27 @@ class _TaggedCauchyNativeRuntime:
             ctypes.c_void_p, ctypes.c_size_t,
         )
         self.library.ye3t_tagged_evaluate_with_features.restype = ctypes.c_int
+        native_metadata = hasattr(self.library, "ye3t_tagged_species_count")
+        if native_metadata:
+            for name, arguments, result in (
+                ("species_count", (ctypes.c_void_p,), ctypes.c_int),
+                ("species_name", (ctypes.c_void_p, ctypes.c_int), ctypes.c_char_p),
+                ("maximum_cutoff", (ctypes.c_void_p,), ctypes.c_double),
+                ("feature_count", (ctypes.c_void_p,), ctypes.c_int),
+                ("has_ordinary_backbone", (ctypes.c_void_p,), ctypes.c_int),
+            ):
+                function = getattr(self.library, "ye3t_tagged_" + name)
+                function.argtypes, function.restype = arguments, result
         self.model = model if not isinstance(model, (str, Path)) else None
         temporary = None
         if self.model is None:
             path = Path(model)
-            metadata = json.loads(path.read_text(encoding="utf-8"))
+            # Current libraries expose metadata from the already verified
+            # native model. Avoid expanding the artifact's offline proof into
+            # Python objects just to read species, cutoff and feature width.
+            metadata = None if native_metadata else json.loads(path.read_text(encoding="utf-8"))
+            self.has_ordinary_backbone = False
+        if self.model is None and not native_metadata:
             if metadata.get("schema") == "ye3t_tagged_cauchy_composite_v1":
                 component = path.parent / metadata["tagged_component"]["path"]
                 tagged_metadata = json.loads(component.read_text(encoding="utf-8"))
@@ -104,7 +120,7 @@ class _TaggedCauchyNativeRuntime:
             self.cutoff = float(cutoff)
             self.feature_count = int(feature_count)
             self.has_ordinary_backbone = tagged_metadata is not metadata
-        else:
+        elif self.model is not None:
             temporary = tempfile.TemporaryDirectory(prefix="ye3t_tagged_native_")
             path = Path(temporary.name) / "model.ye3t.json"
             text, self.preparation_cache_status = prepared_tagged_model(model)
@@ -123,6 +139,13 @@ class _TaggedCauchyNativeRuntime:
             if temporary is not None:
                 temporary.cleanup()
         self.handle = self._resident.handle
+        if self.model is None and native_metadata:
+            names = [self.library.ye3t_tagged_species_name(self.handle, index).decode("utf-8")
+                     for index in range(self.library.ye3t_tagged_species_count(self.handle))]
+            self.type_map = {name: index for index, name in enumerate(names)}
+            self.cutoff = self.library.ye3t_tagged_maximum_cutoff(self.handle)
+            self.feature_count = self.library.ye3t_tagged_feature_count(self.handle)
+            self.has_ordinary_backbone = bool(self.library.ye3t_tagged_has_ordinary_backbone(self.handle))
         self.selected_policy = self._resident.policy
         self.neighbor_skin = 0.3
         self._topology = None

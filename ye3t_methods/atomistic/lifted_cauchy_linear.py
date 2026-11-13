@@ -1234,13 +1234,13 @@ class LiftedCauchyPolynomialSource:
         return disp, neighbor_types, x, unit, active, cutoff
 
     @staticmethod
-    def _compiler_ordered_regular_solid(angular_l, geometry):
+    def _compiler_ordered_regular_solid(angular_l, geometry, *, with_derivatives=True):
         disp, _neighbor_types, x, unit, _active, cutoff = geometry
         angular_l = int(angular_l)
         if angular_l == 0:
             return (
                 torch.ones_like(x).unsqueeze(1),
-                disp.new_zeros((int(disp.shape[0]), 1, 3)),
+                disp.new_zeros((int(disp.shape[0]), 1, 3)) if with_derivatives else None,
             )
         if angular_l == 1:
             physical_map = disp.new_tensor(
@@ -1252,16 +1252,11 @@ class LiftedCauchyPolynomialSource:
             )
             return (
                 disp @ physical_map.T / cutoff,
-                physical_map.unsqueeze(0).expand(int(disp.shape[0]), -1, -1)
-                / cutoff,
+                (physical_map.unsqueeze(0).expand(int(disp.shape[0]), -1, -1)
+                 / cutoff) if with_derivatives else None,
             )
         harmonics = real_spherical_harmonics_l_from_unit_cartesian(
             angular_l, unit
-        )
-        _detached_harmonics, angular_dx = (
-            real_spherical_harmonics_l_from_cartesian_with_derivatives(
-                angular_l, disp
-            )
         )
         order = (
             tuple(
@@ -1276,16 +1271,24 @@ class LiftedCauchyPolynomialSource:
         )
         index = torch.as_tensor(order, dtype=torch.long, device=disp.device)
         angular = harmonics.index_select(0, index).transpose(0, 1)
-        angular_dx = angular_dx.index_select(0, index).permute(1, 0, 2)
         scale = math.sqrt(4.0 * math.pi / (2 * angular_l + 1))
         angular = scale * angular.to(disp)
-        angular_dx = scale * angular_dx.to(disp)
         radial_power = x.pow(angular_l)
+        solid = radial_power.unsqueeze(1) * angular
+        if not with_derivatives:
+            # Preserve the geometry graph; callers requesting only values do
+            # not need the separately materialized derivative tensor.
+            return solid, None
+        _detached_harmonics, angular_dx = (
+            real_spherical_harmonics_l_from_cartesian_with_derivatives(
+                angular_l, disp
+            )
+        )
+        angular_dx = scale * angular_dx.index_select(0, index).permute(1, 0, 2).to(disp)
         if angular_l == 0:
             radial_power_dr = torch.zeros_like(x)
         else:
             radial_power_dr = angular_l * x.pow(angular_l - 1) / cutoff
-        solid = radial_power.unsqueeze(1) * angular
         solid_dx = (
             radial_power.unsqueeze(1).unsqueeze(2) * angular_dx
             + radial_power_dr.unsqueeze(1).unsqueeze(2)

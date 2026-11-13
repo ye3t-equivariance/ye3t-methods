@@ -111,6 +111,8 @@ def _normalized_request(basis):
         "partitions": partitions,
         "targets": targets,
         "compiler": compiler,
+        "eta_max": {order: _value_by_order(basis["eta_max_per_rank"], order)
+                    for order in tensor_orders} if "eta_max_per_rank" in basis else {},
     }
 
 
@@ -126,6 +128,7 @@ def linear_catalogue_preflight(basis):
             request["content_ids"][tensor_order],
             range(request["lmax"][tensor_order] + 1),
             multiplicity_partitions=request["partitions"][tensor_order],
+            eta_max=request["eta_max"].get(tensor_order),
         )
         total += int(count)
         rows.append(
@@ -158,6 +161,8 @@ def linear_catalogue_preflight(basis):
         identity["content_ids_by_tensor_order"] = {
             str(key): list(value) for key, value in request["content_ids"].items()
         }
+    if request["eta_max"]:
+        identity["eta_max_per_rank"] = {str(key): value for key, value in request["eta_max"].items()}
     return {
         "schema": "ye3t_linear_catalogue_preflight_v1",
         "coefficient_compilation_performed": False,
@@ -218,6 +223,7 @@ def _candidate_contents(request, tensor_order):
         request["content_ids"][tensor_order],
         range(request["lmax"][tensor_order] + 1),
         multiplicity_partitions=request["partitions"][tensor_order],
+        eta_max=request["eta_max"].get(tensor_order),
     )
     maximum = request["compiler"]["maximum_exact_symbolic_bytes"]
     return tuple(sorted(values, key=lambda value: _content_sort_key(value, maximum)))

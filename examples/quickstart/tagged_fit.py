@@ -7,6 +7,7 @@ workflow is in publication/cost_comparison/refit_paper_ni.py. Outputs go under
 """
 import os
 from pathlib import Path
+from time import perf_counter
 from ase.io import read
 from ye3t import YE3TRepresentation
 from ye3t_methods import Basis, LinearModel
@@ -30,7 +31,7 @@ config = {
         'factorization': 'cauchy',
         'subspace': 'full',
         'uncoupled_factor_inputs': {
-            'eta_count_per_rank': {1: 4, 2: 3, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
+            'eta_max_per_rank': {1: 1, 2: 2, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
             'l_max_per_rank': {1: 0, 2: 4, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
         },
         'intermediates': {'young_kappa': 'all_valid', 'block_rotation': {'policy': 'all_valid'}},
@@ -80,7 +81,11 @@ config = {
     },
     'model': {
         'kind': 'linear',
-        'fit': {'solver': 'ridge', 'alpha': 1e-08, 'weights': {'energy': 1.0, 'forces': 1.0}},
+        'fit': {
+            'solver': 'ridge', 'objective': 'physical_mse', 'alpha': 1e-08,
+            'coefficient_penalty': 'training_normalized',
+            'weights': {'energy': 1.0, 'forces': 1.0},
+        },
         'reference_energy': {'per_species_E0_eV': {'Ni': 0.0}, 'fit_E0': True},
     },
     'targets': {'energy': 'energy', 'forces': 'forces', 'stress': None},
@@ -89,15 +94,20 @@ config = {
 
 
 structures = read(config["metadata"]["training_structures"], index=":")
+started = perf_counter()
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
+print("coefficient-free catalogue preview", basis.catalogue.counts()["by_component"])
+planned = perf_counter()
 model = LinearModel(basis).fit(structures, config=config)
+fitted = perf_counter()
 
 output = Path(config["metadata"]["output_path"])
 output.parent.mkdir(parents=True, exist_ok=True)
 artifact = model.write(output)
 restored = LinearModel.read(artifact)
 atoms = read(config["metadata"]["evaluation_structure"])
+metrics = restored.score([atoms], config=config)
 reference_energy = atoms.get_potential_energy()
 atoms.calc = restored.ase_calculator(evaluator=config["runtime"]["evaluator"],
                                      neighbors=config["runtime"]["neighbors"])
@@ -108,3 +118,5 @@ print("saved model", artifact)
 print("validation reference energy / eV", reference_energy)
 print("validation predicted energy / eV", atoms.get_potential_energy())
 print("force shape", atoms.get_forces().shape)
+print("held-out metrics", metrics)
+print("planning / fit seconds", planned - started, fitted - planned)

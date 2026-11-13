@@ -202,13 +202,15 @@ ranks in this example. ``angular_patterns_by_rank`` and
 ``source_block_partitions_by_rank`` select physical input contents; the compiler
 determines their independent scalar image and coupling coefficients.
 The default native CPU evaluator uses the compiled polynomial plan.
-Full mathematical validation is performed when loading the compiled source;
-the persistent cache avoids recomputing its coefficients for identical requests.
+Production general-tagged loading checks stored identity and schema without
+exact coefficient reconstruction. Explicit certificate/full diagnostics remain
+available; the persistent cache reuses coefficients for identical requests.
 Cold compilation cost depends on the requested contents and angular resolution.
 
 ``examples/quickstart/tagged_fit.py`` fits this same catalogue to labeled ASE
 structures. ``saved_ase_export.py`` loads that fitted model and writes a
-LAMMPS AUTO model and input. The complete saved paper catalogue can be inspected
+LAMMPS direct-schedule model and input. Automatic portfolio execution is a
+separate configured capability. The complete saved paper catalogue can be inspected
 using ``paper_ni_portable_ase.py``.
 
 For existing descriptor-first applications, ``YE3TDescriptors.ye3t_basis``
@@ -227,8 +229,8 @@ The compact linear model fits precomputed energies and forces and can include
 ASE Voigt stress rows with ``stress_weight``. The fixture supplies these labels.
 ``examples/quickstart/tagged_fit.py`` uses a compact two-block catalogue and
 reports both source-block Young partitions and angular intermediates. Its
-bundled Ta targets are manufactured interface fixtures, so its fitted error
-is not an accuracy result for a physical Ta potential.
+bundled Ni targets form a small reference-data subset demonstrating execution;
+its fitted error is not a full scientific model comparison.
 ``LinearModel.write`` produces a versioned, hash-bound ``.ye3t.json`` model;
 ``LinearModel.read`` restores it. An ASE calculator can evaluate energy,
 forces, and stress. ``export_lammps`` writes the tagged deployment artifact;

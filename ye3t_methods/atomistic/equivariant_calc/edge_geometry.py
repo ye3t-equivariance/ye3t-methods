@@ -228,11 +228,13 @@ def edge_displacements_from_indices(
     edge_index_t = torch.as_tensor(edge_index, dtype=torch.long, device=positions.device)
     if edge_index_t.ndim != 2 or tuple(edge_index_t.shape[:1]) != (2,):
         raise ValueError("edge_index must have shape [2, n_edges].")
-    if edge_index_t.shape[1] == 0:
-        return positions.new_zeros((0, 3))
     src = edge_index_t[0]
     dst = edge_index_t[1]
     disp = positions.index_select(0, dst) - positions.index_select(0, src)
+    # Keep empty position/cell maps connected so callers can differentiate
+    # their zero energy and force contributions through the same workflow.
+    if edge_index_t.shape[1] == 0 and cell is None and edge_cell is None:
+        return disp
     if shifts is not None:
         if cell is None and edge_cell is None:
             raise ValueError(

@@ -120,10 +120,11 @@ def _jsonable(value):
     )
 
 
-def _load_compiled(compiled, compiler_validation="full"):
+def _load_compiled(compiled, compiler_validation="full", *, _consume=False):
     if isinstance(compiled, CompiledTaggedCauchyImage):
         return compiled.validate(compiler_validation=compiler_validation)
-    return CompiledTaggedCauchyImage.from_dict(compiled, compiler_validation=compiler_validation)
+    return CompiledTaggedCauchyImage.from_dict(
+        compiled, compiler_validation=compiler_validation, _consume=_consume)
 
 
 def _generator_base(generator):
@@ -525,9 +526,10 @@ def _validate_source_plan(source_plan, compiled, program):
 class TaggedCauchyImageEvaluator:
     """Binary64 evaluator of a compiler-owned tagged physical image."""
 
-    def __init__(self, compiled, source_plan, real_program, backend="reference", compiler_validation="full"):
+    def __init__(self, compiled, source_plan, real_program, backend="reference", compiler_validation="full", *, _consume_compiled=False):
         self.compiler_validation = compiler_validation
-        self.compiled = _load_compiled(compiled, compiler_validation=compiler_validation)
+        self.compiled = _load_compiled(
+            compiled, compiler_validation=compiler_validation, _consume=_consume_compiled)
         self.program = _validate_real_program(real_program, self.compiled)
         self.source_plan = _validate_source_plan(
             source_plan, self.compiled, self.program
@@ -750,7 +752,7 @@ class TaggedCauchyImageEvaluator:
                     indices = torch.tensor([entry[0] for entry in entries], device=centers.device)
                     sources = torch.tensor([entry[1] for entry in entries], device=centers.device)
                     edge_feature_derivative[:, feature] = torch.einsum("es,esd->ed",
-                        derivatives.index_select(0, centers).index_select(1, indices),
+                        derivatives.index_select(1, indices).index_select(0, centers),
                         source_derivatives.index_select(1, sources))
             return features, edge_feature_derivative
 
@@ -1089,10 +1091,11 @@ def load_tagged_cauchy_image_model(path, compiler_validation="full"):
     """
 
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    return _load_tagged_cauchy_image_payload(payload, compiler_validation=compiler_validation)
+    return _load_tagged_cauchy_image_payload(
+        payload, compiler_validation=compiler_validation, _consume=True)
 
 
-def _load_tagged_cauchy_image_payload(payload, compiler_validation="full"):
+def _load_tagged_cauchy_image_payload(payload, compiler_validation="full", *, _consume=False):
     """Validate one parsed artifact through the common model-loading path."""
     payload = dict(payload)
     expected = str(payload.pop("self_hash", ""))
@@ -1112,7 +1115,8 @@ def _load_tagged_cauchy_image_payload(payload, compiler_validation="full"):
     # The evaluator performs full compiler validation. Passing the serialized
     # compiler directly avoids reconstructing the same proof twice per load.
     evaluator = TaggedCauchyImageEvaluator(payload["compiler_artifact"], source_plan, real_program,
-                                         compiler_validation=compiler_validation)
+                                         compiler_validation=compiler_validation,
+                                         _consume_compiled=_consume)
     if str(evaluator.compiled.self_hash) != str(payload["compiler_artifact_hash"]):
         raise ValueError("Tagged-Cauchy V3 compiler binding changed.")
     if readout.get("schema") != TAGGED_CAUCHY_READOUT_SCHEMA:

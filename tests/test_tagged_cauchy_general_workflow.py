@@ -47,6 +47,33 @@ def general_descriptor(tmp_path_factory):
     })
 
 
+@pytest.mark.parametrize("execution_policy", ["direct", "auto"])
+def test_native_descriptors_do_not_depend_on_zero_readout(general_descriptor, execution_policy):
+    from ye3t_methods.atomistic.tagged_cauchy_native import _TaggedCauchyNativeRuntime, _bundled_native_library_path
+    library = os.environ.get("YE3T_TAGGED_C_API_LIBRARY") or _bundled_native_library_path()
+    if not library:
+        pytest.skip("requires optional built tagged C ABI library")
+    evaluator = general_descriptor.metadata["tagged_cauchy_image_evaluator"]
+    model = TaggedCauchyImageLinearModel(evaluator,
+        {name: np.zeros(evaluator.feature_count) for name in evaluator.species_order},
+        {name: 0. for name in evaluator.species_order})
+    atoms = Atoms("HOH", positions=[[0., 0., 0.], [1., .2, .1], [.3, 1.1, -.2]])
+    native = _TaggedCauchyNativeRuntime(model, library_path=library, execution_policy=execution_policy)
+    try:
+        for displacement in (0., .03):
+            atoms.positions[1, 0] += displacement
+            expected = general_descriptor.create(atoms)
+            assert np.max(np.abs(expected)) > 1e-6
+            actual = native.evaluate_atoms(atoms, features_only=True)
+            np.testing.assert_allclose(actual, expected, rtol=2e-9, atol=2e-10)
+            energy, forces, _, _, values = native.evaluate_atoms(atoms, return_features=True)
+            np.testing.assert_allclose(values, expected, rtol=2e-9, atol=2e-10)
+            assert energy == 0.
+            np.testing.assert_array_equal(forces, np.zeros_like(forces))
+    finally:
+        native.close()
+
+
 def test_general_compiler_cache_round_trip(general_descriptor):
     payload = general_descriptor.metadata["tagged_cauchy_image_config"]
     cached = YE3TDescriptors.ye3t_basis({

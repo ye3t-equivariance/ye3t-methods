@@ -28,7 +28,7 @@ config = {
         "parent": {"young_lambda": "(N)", "L": 1, "parity": "odd"},
         "factorization": "cauchy", "subspace": "full",
         "uncoupled_factor_inputs": {
-            "eta_count_per_rank": {1: 2, 2: 2, 3: 2, 4: 2},
+            "eta_max_per_rank": {1: 1, 2: 2, 3: 3, 4: 4},
             "l_max_per_rank": {1: 1, 2: 1, 3: 1, 4: 1},
         },
         "intermediates": {

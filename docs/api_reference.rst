@@ -48,12 +48,16 @@ Torch models; versioned artifact schema identifiers remain readable.
        compiler-selected full-multiplet routes on the CPU reference evaluator.
    * - ``basis.labels`` / ``basis.describe(index, format="text")``
      - Inspect compiler-accepted columns; ``format="latex"`` is also available.
-   * - ``basis.create(atoms)``
+   * - ``basis.create(atoms, derivatives=False)``
      - Return finite real ``float64`` NumPy rows in catalogue order. Scalar
        bases use ``(n_atoms, n_features)``; full-multiplet ``L>0``
-       basis uses ``(n_atoms, n_multiplets, 2*L+1)``.
-   * - ``basis.create_many(structures)``
-     - Return one ordered descriptor array per structure.
+       basis uses ``(n_atoms, n_multiplets, 2*L+1)``. ``derivatives=True``
+       or ``"full"`` also returns ``dB/dR`` at fixed cell with the center
+       axis first and ``(displaced_atom, xyz)`` last; ``"summed"`` returns
+       the derivative of the sum over centers. See :doc:`evaluators`.
+   * - ``basis.create_many(structures, derivatives=False)``
+     - Return one ordered descriptor array (or values/derivative pair) per
+       structure.
    * - ``LinearModel(basis, reference_energies=None)``
      - Create the fixed-feature scalar readout; Phi rejects reference offsets.
    * - ``model.fit(structures, regularization=..., energy_weight=...,

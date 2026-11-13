@@ -151,6 +151,20 @@ TaggedCauchyCPUEvaluator::TaggedCauchyCPUEvaluator(const TaggedCauchyModel *mode
   moment_node_factor_ = std::move(readout.moment_node_factor);
   moment_node_terminal_offsets_ = std::move(readout.moment_node_terminal_offsets);
   moment_node_terminal_moments_ = std::move(readout.moment_node_terminal_moments);
+  // The energy readout may prune moments whose fitted weights vanish.
+  // Descriptor output must still evaluate every compiler feature, independently
+  // of those weights. Prepare the complementary moment indices once.
+  descriptor_missing_moments_.resize(model_->species_order.size());
+  for (std::size_t species = 0; species < model_->species_order.size(); ++species) {
+    std::vector<bool> live(model_->real_moment_keys.size(), false);
+    for (auto index = species_live_moment_offsets_[species];
+         index < species_live_moment_offsets_[species + 1]; ++index)
+      live[static_cast<std::size_t>(species_live_moments_[static_cast<std::size_t>(index)])] = true;
+    for (std::size_t moment = 0; moment < live.size(); ++moment)
+      if (!live[moment]) descriptor_missing_moments_[species].push_back(static_cast<int>(moment));
+  }
+  // Free-tag factors also belong to zero-weight feature terms.
+  for (const auto &term : model_->terms) maximum_term_p_ = std::max(maximum_term_p_, term.p);
   free_count_by_p_.resize(static_cast<std::size_t>(maximum_term_p_ + 1), 1.0);
   moment_node_values_.resize(moment_node_parent_.size());
   moment_node_adjoint_.resize(moment_node_parent_.size());
@@ -883,13 +897,29 @@ void TaggedCauchyCPUEvaluator::evaluate(int atom_count, const int *central_speci
 
       std::fill(density_adjoint_.begin(), density_adjoint_.end(), 0.0);
       std::fill(moment_adjoint_.begin(), moment_adjoint_.end(), 0.0);
-      double energy = model.offsets[species];
+      // Scalar image coordinates can contain large cancelling moment terms.
+      // Keep the readout accumulator wider than the public FP64 result.
+      long double energy = model.offsets[species];
       if (model.deployment_kind == TaggedCauchyDeploymentKind::LegacyMomentV2)
         for (int p = 0; p <= maximum_term_p_; ++p)
           free_count_by_p_[static_cast<std::size_t>(p)] =
               falling_factorial(edge_count, p, model.tag_count);
 
       if (atomic_features != nullptr) {
+        if (!use_binary_moments) {
+          for (const int moment : descriptor_missing_moments_[species]) {
+            double sum = 0.0;
+            const auto &factors = model.real_moment_flat_indices[static_cast<std::size_t>(moment)];
+            for (std::int64_t edge = 0; edge < edge_count; ++edge) {
+              double product = 1.0;
+              for (const int factor : factors)
+                product *= component_values_[static_cast<std::size_t>(edge) *
+                    static_cast<std::size_t>(total_components_) + static_cast<std::size_t>(factor)];
+              sum += product;
+            }
+            moment_[static_cast<std::size_t>(moment)] = sum;
+          }
+        }
         double *features = atomic_features +
             static_cast<std::size_t>(center) * static_cast<std::size_t>(model.feature_count);
         std::fill(features, features + model.feature_count, 0.0);
@@ -1022,7 +1052,7 @@ void TaggedCauchyCPUEvaluator::evaluate(int atom_count, const int *central_speci
         // division-free adjoint schedule below.
         for (std::int64_t term = term_begin; term < term_end; ++term) {
           const std::size_t t = static_cast<std::size_t>(term);
-          double product = term_coefficient_[t];
+          long double product = term_coefficient_[t];
           for (std::int64_t index = term_density_offsets_[t]; index < term_density_offsets_[t + 1];
                ++index)
             product *= density_[static_cast<std::size_t>(
@@ -1413,6 +1443,9 @@ double TaggedCauchyCPUEvaluator::memory_usage() const
   bytes += species_live_moment_offsets_.capacity() * sizeof(std::int64_t);
   bytes += species_live_moments_.capacity() * sizeof(int);
   bytes += species_live_moment_nodes_.capacity() * sizeof(int);
+  bytes += descriptor_missing_moments_.capacity() * sizeof(std::vector<int>);
+  for (const auto &moments : descriptor_missing_moments_)
+    bytes += moments.capacity() * sizeof(int);
   bytes += adjoint_remaining_offsets_.capacity() * sizeof(std::int64_t);
   bytes += adjoint_remaining_flat_.capacity() * sizeof(int);
   bytes += adjoint_source_index_.capacity() * sizeof(int);

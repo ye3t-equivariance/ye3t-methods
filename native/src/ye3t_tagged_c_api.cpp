@@ -200,6 +200,29 @@ void *ye3t_tagged_open(const char *path, int automatic, char *error, std::size_t
 
 void ye3t_tagged_close(void *handle) noexcept { delete static_cast<Handle *>(handle); }
 
+int ye3t_tagged_species_count(void *handle) noexcept {
+  return handle ? static_cast<int>(static_cast<Handle *>(handle)->model.species_order.size()) : -1;
+}
+
+const char *ye3t_tagged_species_name(void *handle, int species_index) noexcept {
+  if (!handle) return nullptr;
+  const auto &species = static_cast<Handle *>(handle)->model.species_order;
+  if (species_index < 0 || species_index >= static_cast<int>(species.size())) return nullptr;
+  return species[static_cast<std::size_t>(species_index)].c_str();
+}
+
+double ye3t_tagged_maximum_cutoff(void *handle) noexcept {
+  return handle ? static_cast<Handle *>(handle)->model.cutoff : 0.0;
+}
+
+int ye3t_tagged_feature_count(void *handle) noexcept {
+  return handle ? static_cast<Handle *>(handle)->model.feature_count : -1;
+}
+
+int ye3t_tagged_has_ordinary_backbone(void *handle) noexcept {
+  return handle && static_cast<Handle *>(handle)->model.has_ordinary_backbone();
+}
+
 const char *ye3t_tagged_selected_policy(void *handle) noexcept {
   if (!handle) return "invalid";
   return static_cast<Handle *>(handle)->evaluator.selected_evaluator_name();

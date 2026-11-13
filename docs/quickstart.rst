@@ -71,7 +71,7 @@ Choose an example
    * - ``inspect_features.py``
      - Inspect a descriptor label and its mathematical description.
    * - ``saved_ase_export.py``
-     - Export the tagged fit and write a LAMMPS AUTO input and atomic data.
+     - Export the tagged fit and write a LAMMPS direct-policy input and atomic data.
    * - ``per_atom_vector_to_lammps.py``
      - Fit an analytic vector-property fixture and write a LAMMPS property input.
    * - ``paper_ni_portable_ase.py``
@@ -148,8 +148,10 @@ Deployment
 
 Run ``tagged_fit.py`` followed by ``saved_ase_export.py`` from the same working
 directory, or change the saved-model path in the export config. The export
-contains the compiler plans required by LAMMPS AUTO. Run ``lmp -in in.ye3t``
-from the generated directory with ML-YE3T installed.
+contains the compiler's direct numerical schedule. Run ``lmp -in in.ye3t``
+from the generated directory with a V4-capable CPU ML-YE3T build. Automatic
+execution requires a separately compiled portfolio. A plugin build needs its
+ABI-matched plugin loaded before the generated input.
 
 .. literalinclude:: ../examples/quickstart/saved_ase_export.py
    :language: python

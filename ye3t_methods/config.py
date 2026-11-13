@@ -158,12 +158,19 @@ def _component(name, raw, representation, chemical_channels, species, radial):
     product = raw["tensor_product"]
     _keys(product, {"kind", "tag_counts_per_rank"}, f"{name}.tensor_product")
     kind = product.get("kind")
+    density_zero_tags = kind == "density" and radial["family"] == "shifted_jacobi"
+    if density_zero_tags:
+        if "tag_counts_per_rank" in product or representation.L != 0:
+            raise ValueError("Shifted-Jacobi density currently requires scalar output and no tag count setting.")
+        kind = "tagged"
+        product = {"kind": "tagged", "tag_counts_per_rank": {
+            rank: [0] for rank in raw["catalogue"]["ranks"]}}
     if kind not in {"density", "tagged"}:
         raise ValueError(f"Unsupported tensor_product.kind {kind!r} in P1 config resolver.")
     catalogue = raw["catalogue"]
     _keys(catalogue, {"ranks", "nmax_per_rank", "lmax_per_rank",
                       "source_block_partitions_by_rank", "angular_patterns_by_rank",
-                      "selection"}, f"{name}.catalogue")
+                      "selection", "chemical_patterns_by_rank"}, f"{name}.catalogue")
     if not isinstance(catalogue["ranks"], (tuple, list)):
         raise TypeError(f"{name}.catalogue.ranks must be a sequence.")
     ranks = tuple(_integer(rank, f"{name} rank") for rank in catalogue["ranks"])
@@ -245,6 +252,19 @@ def _component(name, raw, representation, chemical_channels, species, radial):
                 raise ValueError("tag_counts_per_rank must contain unique counts in 0..rank.")
             tags[rank] = list(values)
 
+    chemical_patterns = None
+    if "chemical_patterns_by_rank" in catalogue:
+        if kind != "tagged" or representation.L != 0:
+            raise ValueError("chemical_patterns_by_rank currently requires a scalar tagged catalogue; zero tags selects density products.")
+        chemical_patterns = {}
+        for key, rows in catalogue["chemical_patterns_by_rank"].items():
+            rank = _integer(key, "chemical pattern rank")
+            patterns = sorted({tuple(sorted(str(value) for value in row)) for row in rows})
+            if (rank not in ranks or not patterns or any(
+                    len(row) != rank or not set(row).issubset(species) for row in patterns)):
+                raise ValueError("chemical_patterns_by_rank requires rank-length patterns of configured neighbor species.")
+            chemical_patterns[rank] = [list(row) for row in patterns]
+
     maximum_radial = max(nmax.values())
     if kind == "tagged" and all("neighbor_species" in channel for channel in chemical_channels):
         ordered_channels = tuple(
@@ -281,7 +301,8 @@ def _component(name, raw, representation, chemical_channels, species, radial):
         for rank in ranks:
             candidates = sum(count_canonical_leaf_labelings(
                 rank, active_content_ids[rank], range(lmax[rank] + 1),
-                multiplicity_partitions=(partition,))
+                multiplicity_partitions=(partition,),
+                eta_max=dict(representation.eta_max_per_rank or ()).get(rank))
                 for partition in partitions[rank])
             if candidates == 0:
                 raise ValueError(
@@ -289,10 +310,15 @@ def _component(name, raw, representation, chemical_channels, species, radial):
                     "for its selected partitions and physical channels.")
     return {
         "name": str(name), "kind": kind, "ranks": list(ranks),
+        **({"physical_source_kind": "density", "density_realization": "zero_retained_tags"}
+           if density_zero_tags else {}),
         "nmax_per_rank": nmax, "lmax_per_rank": lmax,
+        **({"eta_max_per_rank": {rank: dict(representation.eta_max_per_rank)[rank] for rank in ranks}}
+           if representation.eta_max_per_rank is not None else {}),
         "source_block_partitions_by_rank": {rank: [list(row) for row in partitions[rank]] for rank in ranks},
         "repeated_content_min": repeated,
         "tag_counts_per_rank": tags,
+        **({"chemical_patterns_by_rank": chemical_patterns} if chemical_patterns is not None else {}),
         **({"angular_patterns_by_rank": angular_patterns}
            if angular_patterns is not None else {}),
         "physical_eta_by_center": eta_by_center,
@@ -312,7 +338,8 @@ def resolve_basis_config(config, representation, runtime, *,
     Outputs: Frozen BasisResolution with source and capability records.
     Does not: Create descriptor labels, coupling coefficients, or evaluators.
     """
-    if isinstance(config, Mapping) and config.get("tensor_product", {}).get("kind") == "shell_density":
+    from .shell_linear import uses_compiler_scalar_config
+    if uses_compiler_scalar_config(config):
         from .shell_linear import resolve_shell_basis
         return resolve_shell_basis(config, representation, runtime)[0]
     if not isinstance(representation, YE3TRepresentation):
@@ -348,7 +375,9 @@ def resolve_basis_config(config, representation, runtime, *,
     requested_chemistry = factors.get("chemical", {"kind": "explicit"})
     has_tagged = any(isinstance(row, Mapping) and
                      isinstance(row.get("tensor_product"), Mapping) and
-                     row["tensor_product"].get("kind") == "tagged"
+                     (row["tensor_product"].get("kind") == "tagged" or
+                      row["tensor_product"].get("kind") == "density" and
+                      row.get("single_factors", factors)["radial"].get("family") == "shifted_jacobi")
                      for row in raw_components.values())
     if (isinstance(requested_chemistry, Mapping)
             and has_tagged
@@ -379,7 +408,9 @@ def resolve_basis_config(config, representation, runtime, *,
     device = runtime.get("device", "cpu")
     dtype = runtime.get("dtype", "float64")
     cache = runtime.get("cache", {"mode": "auto"})
-    _keys(cache, {"mode"}, "runtime.cache")
+    _keys(cache, {"mode", "directory"}, "runtime.cache")
+    if cache.get("directory") is not None and not isinstance(cache["directory"], str):
+        raise ValueError("runtime.cache.directory must be a path string or None.")
     if evaluator not in {"auto", "native_cpu", "torch", "reference"}:
         raise ValueError("Unsupported runtime.evaluator.")
     if neighbors not in {"auto", "ase", "matscipy"}:
@@ -407,9 +438,9 @@ def resolve_basis_config(config, representation, runtime, *,
                             for component in components if rank in component["ranks"]), default=0)
         required_l = max((component["lmax_per_rank"][rank]
                           for component in components if rank in component["ranks"]), default=0)
-        hint_eta = capacity["eta_count_per_rank"][rank]
+        hint_eta = capacity.get("eta_count_per_rank", {}).get(rank)
         hint_l = capacity["l_max_per_rank"][rank]
-        if required_eta > hint_eta:
+        if hint_eta is not None and required_eta > hint_eta:
             warnings.append(f"rank {rank}: eta capacity expanded from {hint_eta} to {required_eta} physical channels per center")
             capacity["eta_count_per_rank"][rank] = required_eta
         if required_l > hint_l:
@@ -437,8 +468,8 @@ def resolve_basis_config(config, representation, runtime, *,
         elif (resolved_rep.group != "O3"
               or (resolved_rep.L == 0 and resolved_rep.parity != "even")
               or resolved_rep.factorization != "cauchy" or resolved_rep.subspace != "full"
-              or resolved_rep.young_kappa[0] != "all_valid"
-              or resolved_rep.block_rotation[0] != "all_valid"):
+              or resolved_rep.L > 0 and (resolved_rep.young_kappa[0] != "all_valid"
+                                        or resolved_rep.block_rotation[0] != "all_valid")):
             component_status[component["name"]] = "unsupported_tagged_symmetry_or_factorization"
         elif resolved_rep.L > 0:
             component_status[component["name"]] = "tagged_carrier_raw_opportunities_available"
@@ -820,11 +851,47 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
         raise ValueError("Configured scalar model needs fit and reference_energy sections.")
     if output.get("scope") != "total_energy":
         raise ValueError("Configured scalar fitting supports total_energy output only.")
+    components = resolution.to_dict()["components"]
+    if (len(components) == 1 and components[0]["kind"] == "tagged"
+            and config["runtime"].get("evaluator", "auto") != "native_cpu"
+            and config["runtime"].get("neighbors", "auto") != "auto"):
+        raise ValueError("Scalar tagged fitting with auto/torch/reference evaluation requires runtime.neighbors='auto' for its periodic-image enumeration; select runtime.evaluator='native_cpu' for ASE or matscipy neighbors.")
     fit = model["fit"]
-    _keys(fit, {"solver", "alpha", "solver_options", "weights"}, "model.fit")
+    _keys(fit, {"solver", "alpha", "solver_options", "weights", "objective", "cross_validation",
+                "coefficient_penalty", "normalization_weights"}, "model.fit")
+    objective = fit.get("objective", "source_default")
+    if objective not in {"source_default", "physical_mse"}:
+        raise ValueError("model.fit.objective must be source_default or physical_mse.")
+    coefficient_penalty = fit.get("coefficient_penalty", "raw")
+    if coefficient_penalty not in {"raw", "training_normalized"}:
+        raise ValueError("model.fit.coefficient_penalty must be raw or training_normalized.")
+    if "coefficient_penalty" in fit and objective != "physical_mse":
+        raise ValueError("coefficient_penalty requires physical_mse ridge fitting.")
+    cross_validation = deepcopy(fit.get("cross_validation"))
+    if cross_validation is not None:
+        _keys(cross_validation, {"folds", "seed", "alphas", "group_key"}, "model.fit.cross_validation")
+        if objective != "physical_mse" or fit.get("solver", "ridge") != "ridge":
+            raise ValueError("cross_validation requires physical_mse ridge fitting.")
+        if type(cross_validation.get("folds")) is not int or cross_validation["folds"] < 2:
+            raise ValueError("cross_validation.folds must be an integer >=2.")
+        if type(cross_validation.get("seed")) is not int or cross_validation["seed"] < 0:
+            raise ValueError("cross_validation.seed must be a nonnegative integer.")
+        alphas = cross_validation.get("alphas")
+        if (not isinstance(alphas, (list, tuple)) or not alphas or
+                any(isinstance(value, bool) or not isinstance(value, (int, float)) or
+                    not math.isfinite(value) or value <= 0 for value in alphas)):
+            raise ValueError("cross_validation.alphas must be finite positive numbers.")
+        cross_validation["alphas"] = sorted(set(float(value) for value in alphas))
+        if cross_validation.get("group_key") is not None and not isinstance(cross_validation["group_key"], str):
+            raise ValueError("cross_validation.group_key must be a string or None.")
     solver = fit.get("solver", "ridge")
-    if solver not in {"ridge", "lasso", "ard"}:
-        raise ValueError("Configured scalar solver must be ridge, lasso, or ard.")
+    if solver not in {"ridge", "lasso", "ard", "external"}:
+        raise ValueError("Configured scalar solver must be ridge, lasso, ard, or external.")
+    if objective == "physical_mse" and solver not in {"ridge", "external"}:
+        raise ValueError("The shared physical_mse fitter supports ridge or an external regressor.")
+    if solver == "external" and (objective != "physical_mse" or
+            "alpha" in fit or coefficient_penalty != "raw" or "normalization_weights" in fit):
+        raise ValueError("External regressors require physical_mse; configure their penalty on the regressor, without alpha or training_normalized.")
     options = fit.get("solver_options", {})
     if not isinstance(options, Mapping):
         raise TypeError("model.fit.solver_options must be a mapping.")
@@ -837,6 +904,12 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
         raise ValueError("solver_options must contain portable finite JSON values.") from error
     if solver == "ridge" and portable_options:
         raise ValueError("Ridge config does not accept solver_options.")
+    if solver == "external":
+        _keys(portable_options, {"max_design_bytes"}, "external solver_options")
+        limit = portable_options.get("max_design_bytes", 512 * 1024**2)
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("External max_design_bytes must be a positive integer.")
+        portable_options["max_design_bytes"] = limit
     if solver == "ard" and "alpha" in fit:
         raise ValueError("ARD config uses solver_options rather than alpha.")
     if solver == "lasso" and ("alpha" not in fit or "alpha" in portable_options):
@@ -844,6 +917,8 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
     alpha = float(fit.get("alpha", 1e-8))
     if not math.isfinite(alpha) or alpha < 0:
         raise ValueError("model.fit.alpha must be finite and nonnegative.")
+    if objective == "physical_mse" and alpha <= 0:
+        raise ValueError("physical_mse ridge requires positive alpha.")
     if solver == "lasso" and alpha <= 0:
         raise ValueError("LASSO alpha must be positive.")
     reference = model["reference_energy"]
@@ -882,6 +957,19 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
             any(row_weights[name] and targets.get(name) is None
                 for name in ("forces", "stress"))):
         raise ValueError("Configured row weights must be finite, nonnegative, and have targets.")
+    normalization_weights = None
+    if "normalization_weights" in fit:
+        if coefficient_penalty != "training_normalized" or objective != "physical_mse":
+            raise ValueError("normalization_weights requires training_normalized physical_mse fitting.")
+        normalization_weights = fit["normalization_weights"]
+        _keys(normalization_weights, {"energy", "forces", "stress"}, "model.fit.normalization_weights")
+        normalization_weights = {name: float(normalization_weights.get(name, row_weights[name]))
+                                 for name in row_weights}
+        if (any(not math.isfinite(value) or value < 0 for value in normalization_weights.values())
+                or any(row_weights[name] and not normalization_weights[name] for name in row_weights)
+                or any(normalization_weights[name] and targets.get(name) is None
+                       for name in ("forces", "stress"))):
+            raise ValueError("Normalization weights must cover every fitted target with a positive finite weight.")
     validation = config["validation"]
     _keys(validation, {"checks"}, "validation")
     checks = validation.get("checks", [])
@@ -904,7 +992,11 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
         "basis_resolution_sha256": resolution.sha256,
         "model": {"kind": "linear", "output": {"scope": "total_energy"},
                   "fit": {"solver": solver,
-                          **({"alpha": alpha} if solver != "ard" else {}),
+                          **({"alpha": alpha} if solver not in {"ard", "external"} else {}),
+                          **({"objective": objective} if "objective" in fit else {}),
+                          **({"coefficient_penalty": coefficient_penalty} if "coefficient_penalty" in fit else {}),
+                          **({"normalization_weights": normalization_weights} if normalization_weights is not None else {}),
+                          **({"cross_validation": cross_validation} if cross_validation is not None else {}),
                           "solver_options": portable_options,
                           "weights": row_weights},
                   "reference_energy": {"per_species_E0_eV": offsets,
@@ -917,8 +1009,11 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
     resolved_fit_hash = hashlib.sha256(json.dumps(
         resolved_fit, sort_keys=True, separators=(",", ":"),
         allow_nan=False).encode("utf-8")).hexdigest()
-    return {"method": {"ridge": "ridge", "lasso": "lasso",
-                       "ard": "ardregression"}[solver],
+    return {"objective": objective, "cross_validation": cross_validation,
+            "coefficient_penalty": coefficient_penalty, "normalization_weights": normalization_weights,
+            "method": {"ridge": "ridge", "lasso": "lasso",
+                       "ard": "ardregression", "external": "external"}[solver],
+            "max_design_bytes": portable_options.get("max_design_bytes"),
             "regularization": alpha if solver == "ridge" else 1e-8,
             "sklearn_params": ({**portable_options, "alpha": alpha}
                                if solver == "lasso" else portable_options if solver == "ard" else None),
@@ -990,6 +1085,7 @@ class CataloguePreview:
                     candidates = count_canonical_leaf_labelings(
                         rank, component["active_compiler_content_ids_by_rank"][str(rank)], range(lmax + 1),
                         multiplicity_partitions=(partition,),
+                        eta_max=component.get("eta_max_per_rank", {}).get(str(rank)),
                     )
                     rows.append({"rank": rank, "partition": partition,
                                  "candidate_fixed_contents_before_parity": int(candidates)})
@@ -1044,6 +1140,9 @@ class CataloguePreview:
                        {"tag_counts_by_rank": component["tag_counts_per_rank"]}),
                     "input_Lmax": payload["representation"]["parent"]["L"],
                     "max_records_per_rank": record_cap,
+                    **{name: {str(rank): values[str(rank)] for rank in component["ranks"]}
+                       for name, values in payload["representation"]["uncoupled_factor_inputs"].items()
+                       if name in {"eta_max_per_rank", "retained_max_per_rank"}},
                 }, species=payload["species"])
                 report = count(request)
                 target_L = payload["representation"]["parent"]["L"]
@@ -1072,8 +1171,13 @@ class CataloguePreview:
                     "lmax_per_rank": component["lmax_per_rank"],
                     "source_block_partitions_by_rank": component["source_block_partitions_by_rank"],
                     "tag_counts_by_rank": component["tag_counts_per_rank"],
+                    **{name: {str(rank): values[str(rank)] for rank in component["ranks"]}
+                       for name, values in payload["representation"]["uncoupled_factor_inputs"].items()
+                       if name in {"eta_max_per_rank", "retained_max_per_rank"}},
                     **({"angular_patterns_by_rank": component["angular_patterns_by_rank"]}
                        if "angular_patterns_by_rank" in component else {}),
+                    **({"chemical_patterns_by_rank": component["chemical_patterns_by_rank"]}
+                       if "chemical_patterns_by_rank" in component else {}),
                     "max_records_per_rank": {
                         rank: sum(row["candidate_fixed_contents_before_parity"]
                                   for row in preflight["by_component"][component["name"]]
@@ -1082,7 +1186,11 @@ class CataloguePreview:
                     },
                 }
                 request = tagged_cauchy_image_request(
-                    catalogue=component_catalogue, species=payload["species"]
+                    catalogue={**component_catalogue,
+                        **({"intermediate_selection": payload["representation"]["intermediates"]}
+                           if payload["representation"]["intermediates"] != {
+                               "young_kappa": "all_valid", "block_rotation": {"policy": "all_valid"}}
+                           else {})}, species=payload["species"]
                 )
                 report = count(request)
                 raw_by_rank = {}
@@ -1110,6 +1218,7 @@ class CataloguePreview:
                 for content, angular in iter_canonical_leaf_labelings(
                     rank, component["active_compiler_content_ids_by_rank"][str(rank)], range(lmax + 1),
                     multiplicity_partitions=partitions,
+                    eta_max=component.get("eta_max_per_rank", {}).get(str(rank)),
                 ):
                     if payload["representation"]["group"] == "O3":
                         requested = payload["representation"]["parent"]["parity"]

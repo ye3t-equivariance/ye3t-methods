@@ -38,6 +38,45 @@ def default_linear_cache_directory():
     return Path.home() / ".cache" / "ye3t" / "applications"
 
 
+def cached_linear_geometry_row(atoms, basis_identity, shapes, evaluate, cache=None):
+    """Reuse target-free design rows across fits and training-only folds.
+
+    ``basis_identity`` includes source, selected coordinates, conventions and
+    requested derivative outputs. Geometry keys include periodic images through
+    the cell/PBC and positions. Targets, fit weights and regularization are absent.
+    """
+    cache = {} if cache is None else cache
+    mode = cache.get("mode", "auto")
+    if set(cache) - {"mode", "directory"} or mode not in {"auto", "off", "read_only", "refresh"}:
+        raise ValueError("Linear geometry cache accepts mode=auto/off/read_only/refresh and directory.")
+    identity = hashlib.sha256(basis_identity)
+    for array in (atoms.numbers, atoms.positions, atoms.cell.array, atoms.pbc):
+        values = np.ascontiguousarray(array, dtype="<f8")
+        identity.update(canonical_json_bytes(list(values.shape)))
+        identity.update(values.tobytes())
+    key = identity.hexdigest()
+    directory = cache.get("directory")
+    root = default_linear_cache_directory() if directory is None else Path(directory).expanduser()
+    hit = mode not in {"off", "refresh"} and (root / "linear_sufficient_statistics" / key).exists()
+    if hit:
+        rows = load_linear_sufficient_statistics(key, directory=directory)["arrays"]
+    else:
+        if mode == "read_only":
+            raise FileNotFoundError("Geometry row is absent from the read-only cache; populate mode='auto' first.")
+        rows = {name: np.ascontiguousarray(value) for name, value in evaluate().items()}
+    if set(rows) != set(shapes) or any(rows[name].shape != shape or
+            not np.isfinite(rows[name]).all() for name, shape in shapes.items()):
+        raise ValueError("Linear geometry-row dimensions or values are invalid.")
+    if not hit and mode != "off":
+        content = hashlib.sha256(canonical_json_bytes({name: _array_hash(value)
+            for name, value in sorted(rows.items())})).hexdigest()
+        persist_linear_sufficient_statistics({
+            "schema": LINEAR_STATISTICS_CACHE_SCHEMA, "request_hash": key,
+            "cache_hash": content, "metadata": {"kind": "linear_geometry_row_v1"},
+            "arrays": rows}, directory=directory)
+    return rows, hit
+
+
 def _hash_bytes(value):
     return hashlib.sha256(value).hexdigest()
 

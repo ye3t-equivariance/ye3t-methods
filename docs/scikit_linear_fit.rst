@@ -40,8 +40,82 @@ removed when fitting ends. The default cache directory is
 ``~/.cache/ye3t/applications/geometry_rows/tagged_cauchy_image``;
 ``YE3T_ACE_CACHE_DIR`` selects a different application cache root.
 
-Scaling solver columns
-----------------------
+Physical ridge fitting
+-----------------------
+
+The standard tagged and shell-density quickstarts select
+``objective="physical_mse"`` and ``coefficient_penalty="training_normalized"``
+for ridge. For each structure the data term is
+``w_E * (delta_E / N_atoms)**2 + w_F * mean(delta_F**2) + w_S * mean(delta_stress**2)``,
+averaged over training structures. Training-column norms define the diagonal
+coefficient penalty; the fitted species E0 corrections remain unpenalized.
+The solver uses streamed augmented QR. Cross-validation computes each fold's
+normalization from its training structures only.
+
+Supplied linear estimator
+--------------------------
+
+``LinearModel.fit`` also accepts an already constructed scikit-learn-style
+linear regressor. Set the scalar config to ``solver="external"`` and pass
+``regressor=estimator``. The seven-section construction, physical target keys,
+row weights, reference energies, saving, loading and ASE evaluation stay in
+the same public workflow. See ``examples/quickstart/sklearn_fit.py`` for a
+complete editable config and runnable extxyz input.
+
+.. code-block:: python
+
+   from sklearn.linear_model import Ridge
+
+   config["model"]["fit"] = {
+       "solver": "external",
+       "objective": "physical_mse",
+       "weights": {"energy": 1.0, "forces": 1.0, "stress": 0.0},
+       "solver_options": {"max_design_bytes": 512 * 1024**2},
+   }
+   config["model"]["reference_energy"] = {
+       "per_species_E0_eV": {"Ni": 0.0}, "fit_E0": False,
+   }
+   estimator = Ridge(alpha=1e-8, fit_intercept=False, solver="svd")
+   model = LinearModel(basis).fit(structures, config=config, regressor=estimator)
+   artifact = model.write("external_model.pt")
+   restored = LinearModel.read(artifact)
+
+The estimator receives the actual energy, force and stress rows, each multiplied
+by ``sqrt(weight / target_component_count / training_structure_count)``.
+Their squared residual sum equals the physical data term above. The estimator
+uses its own loss normalization, penalty and optimization settings: Ridge uses
+a squared-residual sum, whereas LASSO divides that sum by twice the number of
+rows. Their alpha values therefore have different meanings. External fitting
+rejects built-in ``alpha``, ``cross_validation`` and ``training_normalized``
+settings. Configure any estimator-specific search or penalty on the supplied
+object. An external estimator's penalty also acts on species E0 correction
+columns when ``fit_E0=True``; use fixed E0 values for descriptor-only penalties.
+The built-in normalized ridge path provides its own explicit penalty semantics.
+
+External fitting materializes one float64 X/y buffer. The byte limit is checked
+from the known row and column counts before allocation, and the actual buffer
+size is recorded. Geometry-row temporaries and the estimator's additional
+workspace are outside this limit. Large problems should use streamed ridge
+unless the full design and estimator workspace fit available memory.
+The supplied training arrays are read-only; an estimator that transforms its
+inputs in place must make its own copy.
+
+The supplied object needs ``fit``, ``predict`` and ``get_params`` methods,
+``fit_intercept=False``, portable finite JSON parameter values, and a finite
+one-dimensional ``coef_`` vector in the original compiler columns. After
+fitting, ``predict(X)`` is checked against ``X @ coef_`` in bounded row chunks.
+The artifact stores coefficients, species offsets and parameter metadata;
+it does not pickle the estimator and needs no scikit-learn import for prediction.
+Nonlinear estimators, nonzero intercepts and feature-transforming pipelines
+without this coefficient representation fail with an actionable error.
+
+References: `Ridge objective, fit_intercept and coef_
+<https://scikit-learn.org/stable/modules/generated/sklearn.linear_model.Ridge.html>`_
+and `LASSO objective
+<https://scikit-learn.org/stable/modules/generated/sklearn.linear_model.Lasso.html>`_.
+
+Configured LASSO and ARD scaling
+--------------------------------
 
 In the standardized config, ``model.fit.solver_options.column_scaling="rms"``
 scales the weighted training design before a LASSO or ARD fit. The default is
@@ -135,7 +209,17 @@ then uses ``model.fit`` for ridge/LASSO/ARD and row weights,
 for the stored ASE energy/force/stress keys. A stress target needs an explicit
 stress weight. ``validation.checks`` can request ``force_fd`` and
 ``round_trip``; those checks execute on the first training structure and
-record their results with the fitted model. Per-atom non-scalar targets use
+record their results with the fitted model. Scalar validation uses the configured
+``runtime.evaluator`` and ``runtime.neighbors`` for both the fitted and reloaded
+calculators. Independent native/reference regression tests qualify agreement
+between evaluator implementations. For a scalar tagged fit, ``auto``, ``torch``
+and ``reference`` use ``neighbors="auto"`` for their periodic-image enumeration;
+choose ``native_cpu`` for explicit ASE or matscipy neighbor construction.
+An incompatible combination is rejected before fitting or materializing coefficients.
+This configured-basis requirement also applies to ``auto`` with an explicit
+neighbor builder. A saved model's ``ase_calculator(evaluator="auto", neighbors="ase")``
+can independently select its supported native CPU route.
+Per-atom non-scalar targets use
 the separate selected tagged-carrier route described below.
 The saved fit metadata also retains the normalized fit request and its SHA-256
 identity. Fitting multiple species offsets requires training compositions

@@ -15,6 +15,9 @@ Model persistence
    * - Ordinary density
      - ``.pt`` Torch bundle
      - ASE energy/forces; low-level native and strict PACE routes
+   * - Ordinary shifted-Jacobi density, zero-retained-tag realization
+     - versioned ``.ye3t.json`` with shared compiler schedules
+     - Native CPU ASE and V4 YE3T LAMMPS, ``block_policy direct``
    * - Density or selected tagged ``L>0`` per-atom multiplets
      - versioned, hash-bound ``.ye3t.json`` with saved all-M coefficients
      - ASE real-tesseral mean and optional ARD component covariance
@@ -41,6 +44,12 @@ ACE ``.yace`` control uses ``YE3TYACENativeCalculator.from_artifact``;
 ``LinearModel.read`` does not read a standalone ``.yace`` file. See
 :doc:`evaluators` for the
 supported ASE backends and examples.
+
+The tagged saved-model quickstart also uses ``block_policy direct``. ``auto``
+requires an explicitly compiled execution portfolio; exporting a numerical
+direct schedule alone does not supply that portfolio. The general V4 scalar
+format needs a V4-capable CPU executable or ABI-matched plugin. See the
+multispecies quickstart for an executed tagged/ordinary-density workflow.
 Torch artifacts use Python deserialization and must come from a trusted source.
 The tagged and density full-M JSON loaders check their versioned schemas,
 coordinate conventions, and hashes. Density compiler materialization and

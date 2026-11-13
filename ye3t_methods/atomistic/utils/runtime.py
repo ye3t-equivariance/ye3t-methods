@@ -5,6 +5,8 @@ import tempfile
 from pathlib import Path
 import uuid
 
+from ye3t.cache.artifacts import default_artifact_cache_directory
+
 
 class RuntimePaths:
     """Filesystem locations used by optional runtime caches."""
@@ -68,7 +70,7 @@ def configure_runtime_environment(
     force_local_temp=False,
 ):
     """Configure runtime cache folders without writing into package source."""
-    default_root = Path(runtime_root) if runtime_root is not None else Path(tempfile.gettempdir()) / "ye3t_ace_runtime"
+    default_root = Path(runtime_root) if runtime_root is not None else default_artifact_cache_directory() / "runtime"
     resolved_root = Path(
         os.environ.get("YE3T_ACE_RUNTIME_DIR")
         or os.environ.get("gne3_ace_RUNTIME_DIR")

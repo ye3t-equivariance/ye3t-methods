@@ -43,6 +43,14 @@ not a new label source.
 Caches and reports
 ------------------
 
+Optional Triton kernels use ``runtime/triton_cache`` under the shared YE3T
+cache root (``YE3T_CACHE_DIR``, XDG cache directory, or ``~/.cache/ye3t``).
+Explicit ``TRITON_CACHE_DIR`` and existing application runtime/temp overrides
+take precedence. Configure these before importing the runtime. Kernel binaries
+retain Triton's compiler/device compatibility keys and are reusable across
+processes; they are separate from coupling artifacts and saved model files.
+The first use after migration from the temporary default may compile once.
+
 Compiler counts and plans can be inspected before coefficient materialization.
 Compiled coupling artifacts and source geometry rows have separate cache
 identities. A low-level descriptor-matrix cache stores a fixed training design

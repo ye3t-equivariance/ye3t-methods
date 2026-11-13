@@ -716,6 +716,69 @@ def _rank_values(value, ranks, name):
     return values
 
 
+# Outputs differentiated together in one batched reverse pass.
+_EDGE_DERIVATIVE_OUTPUT_CHUNK = 256
+
+
+def _edge_output_derivatives(outputs, displacements):
+    """Derivatives of per-center outputs with respect to their own edge displacements.
+
+    Purpose: one exact derivative route for descriptor families whose center
+    row depends only on that center's edges.
+    Math: row ``i`` of ``outputs`` depends only on displacements ``d_e`` with
+    ``center(e) = i``, so the gradient of ``sum_i outputs[i, k]`` with respect
+    to ``d_e`` equals ``d outputs[center(e), k] / d d_e``. One-hot cotangents
+    over the center sum give every output in batched reverse passes.
+    Input: ``outputs`` of shape ``[N, ...]`` differentiable in ``displacements``
+    of shape ``[E, 3]``.
+    Output: ``[E, ..., 3]`` at fixed cell.
+    Does not: hold for features coupling different centers.
+    """
+    total = outputs.sum(0).reshape(-1)
+    shape = (displacements.shape[0],) + tuple(outputs.shape[1:]) + (3,)
+    count = int(total.numel())
+    if count == 0 or displacements.shape[0] == 0 or not total.requires_grad:
+        return displacements.new_zeros(shape)
+    pieces = []
+    for start in range(0, count, _EDGE_DERIVATIVE_OUTPUT_CHUNK):
+        stop = min(start + _EDGE_DERIVATIVE_OUTPUT_CHUNK, count)
+        cotangents = total.new_zeros((stop - start, count))
+        cotangents[torch.arange(stop - start), torch.arange(start, stop)] = 1.0
+        (gradient,) = torch.autograd.grad(
+            total, displacements, grad_outputs=cotangents, retain_graph=stop < count,
+            is_grads_batched=True, allow_unused=True)
+        pieces.append(displacements.new_zeros((stop - start,) + tuple(displacements.shape))
+                      if gradient is None else gradient)
+    return torch.cat(pieces).permute(1, 0, 2).reshape(shape)
+
+
+def _position_jacobian_from_edges(edge_derivatives, edges, count, mode):
+    """Scatter per-edge derivatives into ``Basis.create`` position-derivative layouts.
+
+    Math: ``d_e = R[neighbor(e)] - R[center(e)] + shift_e @ cell``, so the
+    derivative ``g_e`` of the center row with respect to ``d_e`` contributes
+    ``+g_e`` at the neighbor and ``-g_e`` at the center; a periodic image of
+    the center cancels exactly.
+    Output: ``"full"`` gives ``[center, *feature_axes, displaced_atom, xyz]``;
+    ``"summed"`` gives ``[*feature_axes, displaced_atom, xyz]`` for the sum
+    over centers.
+    """
+    feature_shape = tuple(edge_derivatives.shape[1:-1])
+    width = int(np.prod(feature_shape, dtype=np.int64))
+    flat = edge_derivatives.reshape(edge_derivatives.shape[0], width, 3)
+    if mode == "summed":
+        from .atomistic.tagged_cauchy_linear import position_jacobian_from_edge_derivative
+
+        return position_jacobian_from_edge_derivative(
+            flat, edges, count, width).reshape(feature_shape + (count, 3))
+    jacobian = flat.new_zeros((count * count, width, 3))
+    centers, neighbors = edges
+    jacobian.index_add_(0, centers * count + neighbors, flat)
+    jacobian.index_add_(0, centers * count + centers, -flat)
+    jacobian = jacobian.reshape(count, count, width, 3).permute(0, 2, 1, 3)
+    return jacobian.reshape((count,) + feature_shape + (count, 3))
+
+
 class Basis:
     """Resolved density, scalar tagged, or explicit motif basis."""
 
@@ -730,7 +793,7 @@ class Basis:
                  channels=None, edge_cutoff=None, edge_basis_backend="site_basis",
                  periodic_image_mode="unique", normalize_motif_features=True,
                  compiled_cache_dir=None, descriptor_cache_dir=None,
-                 compiler_validation="certificate", pair_cutoffs_A=None):
+                 compiler_validation="integrity", pair_cutoffs_A=None):
         self.elements = tuple(str(value) for value in elements)
         if not self.elements or len(set(self.elements)) != len(self.elements):
             raise ValueError("elements must be a nonempty unique sequence.")
@@ -802,8 +865,8 @@ class Basis:
             self.backend = "auto" if backend is None else str(backend)
             cache_dir = (default_linear_cache_directory() / "compiler" / "tagged_cauchy_image"
                          if compiled_cache_dir is None else Path(compiled_cache_dir))
-            if compiler_validation not in {"full", "certificate"}:
-                raise ValueError("compiler_validation must be full or certificate.")
+            if compiler_validation not in {"full", "certificate", "integrity"}:
+                raise ValueError("compiler_validation must be full or certificate or integrity.")
             uses_catalogue = any(value is not None for value in catalogue_options)
             if uses_catalogue:
                 if any(value is not None for value in (radial_degrees, tensor_order, angular_degree)):
@@ -960,6 +1023,8 @@ class Basis:
         bases = tuple(components.values())
         if any(not isinstance(item, cls) for item in bases):
             raise TypeError("Every component must be a Basis.")
+        if any(getattr(item, "_compiler_scalar", False) for item in bases):
+            raise ValueError("Basis.combine has no validated combined archive for compiler scalar moment sources.")
         for item in bases:
             if item.source == "configured":
                 item._materialize_configured()
@@ -1036,7 +1101,8 @@ class Basis:
         Outputs: A Basis with catalogue preview and frozen resolution report.
         Does not: Materialize coefficients until create, labels, or fit.
         """
-        if isinstance(config, Mapping) and config.get("tensor_product", {}).get("kind") == "shell_density":
+        from .shell_linear import uses_compiler_scalar_config
+        if uses_compiler_scalar_config(config):
             if compiled_plan is not None or compiled_cauchy_artifact is not None:
                 raise ValueError("Shell scalar construction compiles its canonical source request.")
             from .shell_linear import initialize_shell_basis
@@ -1195,7 +1261,7 @@ class Basis:
         and ``compile``, then supply the artifact to ``Basis.from_config``.
         The request contains the same record and feature caps used at fit time.
         """
-        if self.source == "shell_density":
+        if getattr(self, "_compiler_scalar", False):
             return deepcopy(self._resolved["request"])
         if self.source != "configured" or len(self._resolved["components"]) != 1:
             raise ValueError("A Cauchy compiler request requires one configured component.")
@@ -1221,12 +1287,20 @@ class Basis:
             "lmax_per_rank": component["lmax_per_rank"],
             "source_block_partitions_by_rank": component["source_block_partitions_by_rank"],
             "tag_counts_by_rank": component["tag_counts_per_rank"],
+            **{name: {str(rank): values[str(rank)] for rank in ranks}
+               for name, values in self._resolved["representation"]["uncoupled_factor_inputs"].items()
+               if name in {"eta_max_per_rank", "retained_max_per_rank"}},
             **({"angular_patterns_by_rank": component["angular_patterns_by_rank"]}
                if "angular_patterns_by_rank" in component else {}),
+            **({"chemical_patterns_by_rank": component["chemical_patterns_by_rank"]}
+               if "chemical_patterns_by_rank" in component else {}),
             "max_records_per_rank": record_counts,
             "max_features_per_rank": raw_by_rank,
             "angular_basis_backend": "exact_weight_space_v1",
         }
+        intermediates = self._resolved["representation"]["intermediates"]
+        if intermediates != {"young_kappa": "all_valid", "block_rotation": {"policy": "all_valid"}}:
+            catalogue["intermediate_selection"] = intermediates
         return tagged_cauchy_image_request(catalogue=catalogue, species=self.elements)
 
     def _density_multiplet_compact_labels(self, component):
@@ -1245,7 +1319,8 @@ class Basis:
             for content, angular in iter_canonical_leaf_labelings(
                     rank, component["active_compiler_content_ids_by_rank"][str(rank)],
                     range(component["lmax_per_rank"][str(rank)] + 1),
-                    multiplicity_partitions=component["source_block_partitions_by_rank"][str(rank)]):
+                    multiplicity_partitions=component["source_block_partitions_by_rank"][str(rank)],
+                    eta_max=component.get("eta_max_per_rank", {}).get(str(rank))):
                 if ("odd" if sum(angular) % 2 else "even") != parity:
                     continue
                 report = count_couplings({
@@ -1442,6 +1517,8 @@ class Basis:
                 "channel_multiplicity_partitions_by_order":
                     component["source_block_partitions_by_rank"],
                 "target_descriptor_counts": [compiled_expected],
+                **({"eta_max_per_rank": component["eta_max_per_rank"]}
+                   if "eta_max_per_rank" in component else {}),
                 **({"content_ids_by_tensor_order":
                     component["active_compiler_content_ids_by_rank"]}
                    if physical_eta_bound else {}),
@@ -1508,7 +1585,7 @@ class Basis:
                     "factor_normalization": "none",
                     "spherical_backend": "complex",
                     "spherical_normalization": "pace_y00_one",
-                    "source_backend": "torch",
+                    "source_backend": ("auto" if self._resolved["runtime"]["evaluator"] in {"auto", "native_cpu"} else "torch"),
                     "dtype": "float64",
                     "pace_cutoff_width": [radial["cutoff_width_A"]],
                     "pace_spline_spacing": [0.001],
@@ -1633,7 +1710,13 @@ class Basis:
                               "torch": "reference", "reference": "reference"}[requested_evaluator]
         supplied_artifact = getattr(self, "_compiled_cauchy_artifact", None)
         cache_mode = self._resolved["runtime"]["cache"]["mode"]
-        if len(ranks) == 1 and supplied_artifact is None and cache_mode == "auto":
+        from ye3t.cache import YE3TArtifactStore
+        compiler_validation = ("full" if YE3TArtifactStore(overlays=()).verify == "full"
+                               else "integrity")
+        if (len(ranks) == 1 and supplied_artifact is None and cache_mode == "auto"
+                and "intermediate_selection" not in catalogue
+                and "chemical_patterns_by_rank" not in catalogue
+                and not any(name in catalogue for name in ("eta_max_per_rank", "retained_max_per_rank"))):
             rank = ranks[0]
             materialized = Basis(
                 elements=self.elements, source="tagged_cauchy_image", cutoff=self.cutoff,
@@ -1647,7 +1730,7 @@ class Basis:
                    if "angular_patterns_by_rank" in component else {}),
                 max_records_per_rank=record_counts[rank],
                 max_features_per_rank=raw_count,
-                backend=polynomial_backend, compiler_validation="full",
+                backend=polynomial_backend, compiler_validation=compiler_validation,
             )
             descriptor = materialized._descriptor
             labels = materialized.labels
@@ -1660,7 +1743,7 @@ class Basis:
                     "cutoff_A": self.cutoff,
                     "compiled_cache_dir": (None if cache_mode == "off" else
                         default_linear_cache_directory() / "compiler" / "tagged_cauchy_image"),
-                    "compiler_validation": "full",
+                    "compiler_validation": compiler_validation,
                     **({"compiled_artifact": supplied_artifact}
                        if supplied_artifact is not None else {}),
                 },
@@ -1879,7 +1962,7 @@ class Basis:
 
     @property
     def labels(self):
-        if self.source == "shell_density":
+        if getattr(self, "_compiler_scalar", False):
             from .shell_linear import materialize_shell_basis
             materialize_shell_basis(self)
         if self.source == "configured":
@@ -1908,58 +1991,48 @@ class Basis:
         return deepcopy(self._resolved)
 
     def create(self, atoms, *, derivatives=False):
-        """Evaluate descriptors; optionally return tagged position derivatives.
+        """Evaluate descriptors; optionally return their position derivatives.
 
-        By default return the descriptor array. For scalar tagged image bases,
-        ``derivatives=True`` (or ``"full"``) returns ``(values, jacobian)`` with axes
-        ``[center, feature, displaced_atom, xyz]`` for the Jacobian. It is
-        dB/dR at fixed cell, in descriptor units per Angstrom. This option uses
-        the analytic product-rule evaluator, including when values-only calls
-        select the complete native CPU kernel. ``derivatives="summed"`` returns
-        ``[feature, displaced_atom, xyz]`` derivatives of the sum over centers,
-        without allocating the center-by-atom array. Negating and transposing
-        these rows gives a force design matrix for a shared linear readout.
-        Species-dependent fits use the fitting API's species-separated rows.
-        Other sources reject this option.
+        By default return the descriptor array: ``[atom, feature]`` for scalar
+        bases and ``[atom, multiplet, m]`` (real tesseral order) for ``L > 0``.
+        ``derivatives=True`` (or ``"full"``) returns ``(values, jacobian)``; the
+        Jacobian is dB/dR at fixed cell, in descriptor units per Angstrom, with
+        axes ``[center, feature, displaced_atom, xyz]`` for scalar bases and
+        ``[center, multiplet, m, displaced_atom, xyz]`` for ``L > 0``.
+        ``derivatives="summed"`` returns the derivatives of the sum over centers,
+        ``[feature, displaced_atom, xyz]`` or ``[multiplet, m, displaced_atom,
+        xyz]``, without allocating the center-by-atom array. Negating and
+        transposing summed scalar rows gives a force design matrix for a shared
+        linear readout; species-dependent fits use the fitting API's
+        species-separated rows.
+
+        Scalar tagged image bases use the analytic product-rule evaluator.
+        Density, shell-density and tagged carrier bases differentiate their
+        own evaluator with respect to each edge displacement; combined bases
+        concatenate their components. Portable archives provide ``"summed"``.
         """
         if not isinstance(derivatives, bool) and derivatives not in ("full", "summed"):
             raise ValueError("derivatives must be False, True, 'full', or 'summed'.")
         if self.source == "configured":
             self._materialize_configured()
         if derivatives:
-            if self.source == "portable_linear" and derivatives == "summed":
+            mode = "summed" if derivatives == "summed" else "full"
+            if self.source == "portable_linear":
+                if mode != "summed":
+                    raise NotImplementedError("Portable archives provide derivatives='summed' only.")
                 from .portable_archive import portable_feature_design_row
                 row = portable_feature_design_row(self._portable, atoms)
                 return row["site_features"], -row["forces"].T.reshape(len(self.labels), len(atoms), 3)
-            if self.source != "tagged_cauchy_image":
-                raise NotImplementedError(
-                    "Per-center position derivatives currently require a scalar tagged image basis.")
-            evaluator = (self._loaded_tagged_model.evaluator
-                         if hasattr(self, "_loaded_tagged_model") else
-                         self._descriptor.metadata["tagged_cauchy_image_evaluator"])
-            symbols = atoms.get_chemical_symbols()
-            if set(symbols) - set(evaluator.type_map):
-                raise ValueError("Structure contains a species outside the tagged basis.")
+            if self.source == "combined_scalar":
+                parts = tuple(item.create(atoms, derivatives=mode) for item in self._components.values())
+                return (np.concatenate(tuple(part[0] for part in parts), axis=1),
+                        np.concatenate(tuple(part[1] for part in parts),
+                                       axis=0 if mode == "summed" else 1))
+            values, edges, edge_derivatives = self._edge_position_derivatives(atoms)
             with torch.no_grad():
-                edges, _, values, edge_derivatives = evaluator.materialize(
-                    np.asarray(atoms.positions), [evaluator.type_map[name] for name in symbols],
-                    cell=np.asarray(atoms.cell.array), pbc=np.asarray(atoms.pbc))
-                if derivatives == "summed":
-                    from .atomistic.tagged_cauchy_linear import position_jacobian_from_edge_derivative
-                    jacobian = position_jacobian_from_edge_derivative(
-                        edge_derivatives, edges, len(atoms), evaluator.feature_count)
-                    return values.cpu().numpy(), jacobian.cpu().numpy()
-                # Keep the descriptor center axis when scattering dB/d(displacement).
-                # A periodic image of the center has equal and opposite contributions.
-                count = len(atoms)
-                jacobian = edge_derivatives.new_zeros(
-                    (count * count, evaluator.feature_count, 3))
-                centers, neighbors = edges
-                jacobian.index_add_(0, centers * count + neighbors, edge_derivatives)
-                jacobian.index_add_(0, centers * count + centers, -edge_derivatives)
-                jacobian = jacobian.reshape(count, count, evaluator.feature_count, 3)
-            return (values.cpu().numpy(), jacobian.permute(0, 2, 1, 3).cpu().numpy())
-        if self.source == "shell_density":
+                jacobian = _position_jacobian_from_edges(edge_derivatives, edges, len(atoms), mode)
+            return values, jacobian.cpu().numpy()
+        if getattr(self, "_compiler_scalar", False):
             from .shell_linear import shell_geometry
             return shell_geometry(self, atoms)["values"]
         if self.source == "ordered_role_cauchy":
@@ -2053,6 +2126,146 @@ class Basis:
                 not np.isrealobj(rows) or not np.isfinite(rows).all()):
             raise RuntimeError("Scalar Basis.create requires finite real per-atom descriptor rows.")
         return np.asarray(rows, dtype=np.float64)
+
+    def _edge_position_derivatives(self, atoms):
+        """Return ``(values, edge_index, edge_derivatives)`` for ``create``.
+
+        ``edge_derivatives[e]`` is the derivative of the row of edge ``e``'s
+        center with respect to that edge's displacement at fixed cell, with
+        the feature axes of ``create``; ``values`` equal ``create(atoms)``.
+        """
+        if self.source == "tagged_cauchy_image":
+            if hasattr(self, "_loaded_tagged_model"):
+                evaluator = self._loaded_tagged_model.evaluator
+            elif self._descriptor is not None:
+                evaluator = self._descriptor.metadata["tagged_cauchy_image_evaluator"]
+            else:
+                raise RuntimeError("A loaded model retains label identity; construct a Basis to evaluate standalone descriptors.")
+            symbols = atoms.get_chemical_symbols()
+            if set(symbols) - set(evaluator.type_map):
+                raise ValueError("Structure contains a species outside the tagged basis.")
+            with torch.no_grad():
+                edges, _, values, edge_derivatives = evaluator.materialize(
+                    np.asarray(atoms.positions), [evaluator.type_map[name] for name in symbols],
+                    cell=np.asarray(atoms.cell.array), pbc=np.asarray(atoms.pbc))
+            return values.cpu().numpy(), edges, edge_derivatives
+        if getattr(self, "_compiler_scalar", False):
+            from .shell_linear import shell_edge_derivatives
+            return shell_edge_derivatives(self, atoms)
+        if self.source == "density" and getattr(self, "_density_full_m", False):
+            return self._density_full_m_edge_derivatives(atoms)
+        if self.source == "density":
+            return self._density_edge_derivatives(atoms)
+        if self.source == "tagged_carriers":
+            return self._tagged_carrier_edge_derivatives(atoms)
+        if self.source == "ordered_role_cauchy":
+            raise ValueError("Ordered role factors use create_factors with role-by-m multiplets.")
+        if self.source == "explicit_phi":
+            raise ValueError("Ordered explicit Phi evaluates one selected cluster; call create_cluster.")
+        if self.source == "legacy_composite":
+            raise RuntimeError("The legacy composite has no standalone ordered descriptor rows.")
+        raise NotImplementedError(f"Position derivatives are not available for {self.source!r} bases.")
+
+    def _density_edge_derivatives(self, atoms):
+        from ye3t_methods.atomistic.equivariant_calc.gradients import edge_vectors_from_positions
+
+        if self._descriptor is None:
+            raise RuntimeError("A loaded model retains label identity; construct a Basis to evaluate standalone descriptors.")
+        descriptor = self._descriptor._require_runtime()
+        neighbor = descriptor._neighbor_data(atoms)
+        charges, auxiliary = descriptor._auxiliary_inputs(atoms, neighbor)
+        if charges is not None or auxiliary is not None:
+            raise NotImplementedError(
+                "Position derivatives of charge- or moment-dependent density channels are not available.")
+        calculator = descriptor.calculator
+        dtype = calculator.site_basis_config.dtype
+        device = calculator.device
+        positions = torch.as_tensor(np.asarray(neighbor.positions), dtype=dtype, device=device)
+        cell = torch.as_tensor(np.asarray(neighbor.cell), dtype=dtype, device=device)
+        edges = torch.as_tensor(np.asarray(neighbor.edge_index), dtype=torch.long, device=device)
+        shifts = torch.as_tensor(np.asarray(neighbor.shifts), dtype=dtype, device=device)
+        displacements = edge_vectors_from_positions(
+            positions, cell, edges, shifts=shifts).detach().requires_grad_(True)
+        values = calculator._runtime(positions.device)(
+            x_ij=displacements, edge_index=edges,
+            atom_types=torch.as_tensor(np.asarray(neighbor.atom_types), dtype=torch.long, device=device),
+            descriptors=descriptor.descriptor_specs, charges=None, aux_tensor_basis=None,
+            real_if_scalar=True)
+        if torch.is_complex(values) or tuple(values.shape) != (len(atoms), len(self.labels)):
+            raise RuntimeError("Scalar density derivatives require real per-atom descriptor rows.")
+        edge_derivatives = _edge_output_derivatives(values, displacements).detach()
+        rows = values.detach().cpu().numpy()
+        if not np.isfinite(rows).all() or not bool(torch.isfinite(edge_derivatives).all()):
+            raise FloatingPointError("Density position derivatives are nonfinite.")
+        return np.asarray(rows, dtype=np.float64), edges, edge_derivatives
+
+    def _density_full_m_edge_derivatives(self, atoms):
+        from ye3t.core.tesseral import complex_multiplet_to_real_tesseral
+        from ye3t_methods.atomistic.equivariant_calc import neighbor_data_from_ase_atoms
+
+        L = int(self._resolved["representation"]["parent"]["L"])
+        neighbor = neighbor_data_from_ase_atoms(atoms, self.cutoff, self._density_full_m_type_map)
+        edges = torch.as_tensor(neighbor.edge_index, dtype=torch.long)
+        displacements = torch.as_tensor(neighbor.x_ij, dtype=torch.float64).detach().requires_grad_(True)
+        specs = tuple(spec for block in self._density_full_m_specs for spec in block)
+        complex_rows = self._density_full_m_evaluator(
+            x_ij=displacements, edge_index=edges,
+            atom_types=torch.as_tensor(neighbor.atom_types, dtype=torch.long),
+            descriptors=specs, real_if_scalar=False)
+        complex_rows = complex_rows.reshape(len(atoms), 2 * L + 1, len(self._labels)).transpose(1, 2)
+        real_rows = complex_multiplet_to_real_tesseral(complex_rows, L, range(-L, L + 1))
+        rows = real_rows.detach().cpu().numpy()
+        if (rows.shape != (len(atoms), len(self._labels), 2 * L + 1) or
+                not np.isrealobj(rows) or not np.isfinite(rows).all()):
+            raise RuntimeError("Density full-M evaluation returned invalid multiplets.")
+        edge_derivatives = _edge_output_derivatives(real_rows, displacements).detach()
+        if not bool(torch.isfinite(edge_derivatives).all()):
+            raise FloatingPointError("Density multiplet position derivatives are nonfinite.")
+        return np.asarray(rows, dtype=np.float64), edges, edge_derivatives
+
+    def _tagged_carrier_edge_derivatives(self, atoms):
+        from ase.neighborlist import neighbor_list
+        from ye3t_methods.atomistic.tagged_cauchy_carriers import tagged_support_chunks, tagged_support_layout
+
+        # The values call prepares the selected physical-image schedules and evaluator cache.
+        reference = self.create(atoms)
+        descriptor = self._descriptor
+        source_config = descriptor.metadata["tagged_cauchy_carriers_config"]
+        device = str(source_config["device"])
+        dtype = {"float32": torch.float32, "float64": torch.float64}[str(source_config["dtype"])]
+        evaluator = descriptor.metadata["_tagged_carrier_evaluators"][
+            (device, str(source_config["dtype"]), "physical_image")]
+        schedules = descriptor.metadata.get("_tagged_carrier_physical_image_schedules", ())
+        width = 2 * int(self._resolved["representation"]["parent"]["L"]) + 1
+        atom_types = torch.as_tensor(
+            [descriptor.type_map[name] for name in atoms.get_chemical_symbols()], dtype=torch.long, device=device)
+        center, neighbor, images = neighbor_list("ijS", atoms, descriptor.cutoff)
+        edges = torch.as_tensor(np.stack((center, neighbor)), dtype=torch.long, device=device)
+        shifts = torch.as_tensor(images, dtype=torch.long, device=device)
+        layout = tagged_support_layout(edges, len(atoms), shifts)
+        positions = torch.as_tensor(np.asarray(atoms.positions), dtype=dtype, device=device)
+        cell = torch.as_tensor(np.asarray(atoms.cell.array), dtype=dtype, device=device)
+        displacements = (positions.index_select(0, edges[1]) - positions.index_select(0, edges[0])
+                         + shifts.to(dtype) @ cell).detach().requires_grad_(True)
+        edge_values, density = evaluator.geometry_values(displacements, atom_types, edges, len(atoms))
+        images_by_tag = {}
+        for schedule in schedules:
+            tag_count = int(schedule["tag_count"])
+            image = edge_values.new_zeros((len(atoms), int(schedule["output_dimension"])))
+            for support in tagged_support_chunks(
+                    layout, int(schedule["support_tag_count"]), int(source_config["support_chunk_size"])):
+                image = image.index_add(0, support["centers"], evaluator(
+                    tag_count, edge_values, density, support, normalized=False))
+            images_by_tag[tag_count] = image
+        rows = (torch.stack(tuple(images_by_tag[tag_count][:, slice(*span)]
+                                  for tag_count, span in self._tagged_carrier_selection), dim=1)
+                if self._tagged_carrier_selection else displacements.new_zeros((len(atoms), 0, width)))
+        if not np.allclose(rows.detach().cpu().numpy(), reference, rtol=1e-12, atol=1e-12):
+            raise RuntimeError("Tagged carrier derivative evaluation differs from Basis.create.")
+        edge_derivatives = _edge_output_derivatives(rows.to(torch.float64), displacements).detach()
+        if not bool(torch.isfinite(edge_derivatives).all()):
+            raise FloatingPointError("Tagged carrier position derivatives are nonfinite.")
+        return reference, edges, edge_derivatives.to(torch.float64)
 
     def coupling_request(self):
         """Return the core coupling request for this source, when available."""
@@ -2953,9 +3166,11 @@ class LinearModel:
             sklearn_params=_FIT_UNSET, energy_weight=_FIT_UNSET,
             force_weight=_FIT_UNSET, stress_weight=_FIT_UNSET, energy_key=_FIT_UNSET,
             force_key=_FIT_UNSET, stress_key=_FIT_UNSET, fit_E0=_FIT_UNSET,
-            config=None):
+            config=None, regressor=None):
+        if regressor is not None and config is None:
+            raise ValueError("A supplied regressor requires a seven-section config with solver='external'.")
         if self.basis.source == "portable_linear":
-            if config is None or any(value is not _FIT_UNSET for value in (
+            if regressor is not None or config is None or any(value is not _FIT_UNSET for value in (
                     regularization, fit_method, sklearn_params, energy_weight,
                     force_weight, stress_weight, energy_key, force_key,
                     stress_key, fit_E0)):
@@ -3018,6 +3233,8 @@ class LinearModel:
                     stress_key, fit_E0)):
                 raise ValueError("Use config or direct fit arguments, not both.")
             request = resolve_linear_fit_config(config, self.basis)
+            if (request["method"] == "external") != (regressor is not None):
+                raise ValueError("solver='external' requires regressor=estimator; built-in solvers do not accept a supplied regressor.")
             if request.get("output_scope") == "per_atom":
                 from .tesseral_targets import (
                     cartesian_to_real_tesseral, cartesian_tesseral_convention_hash,
@@ -3124,23 +3341,31 @@ class LinearModel:
             old_fitted = self._fitted
             try:
                 self.reference_energies = offsets
-                self.fit(
-                    frames, regularization=request["regularization"],
-                    fit_method=request["method"],
-                    sklearn_params=request["sklearn_params"],
-                    energy_weight=request["energy_weight"],
-                    force_weight=request["force_weight"],
-                    stress_weight=request["stress_weight"],
-                    energy_key=request["energy_key"],
-                    force_key=request["force_key"],
-                    stress_key=request["stress_key"],
-                    fit_E0=request["fit_E0"],
-                )
+                if request["objective"] == "physical_mse":
+                    from .linear_fitting import fit_physical_linear_model
+                    fit_physical_linear_model(self, frames, request, regressor=regressor)
+                else:
+                    self.fit(
+                        frames, regularization=request["regularization"],
+                        fit_method=request["method"],
+                        sklearn_params=request["sklearn_params"],
+                        energy_weight=request["energy_weight"],
+                        force_weight=request["force_weight"],
+                        stress_weight=request["stress_weight"],
+                        energy_key=request["energy_key"],
+                        force_key=request["force_key"],
+                        stress_key=request["stress_key"],
+                        fit_E0=request["fit_E0"],
+                    )
                 checks = request["validation_checks"]
                 report = {"checks": list(checks), "results": {}}
                 if checks:
+                    validation_runtime = request["resolved_fit_config"]["construction"]["runtime"]
+                    validation_evaluator = validation_runtime.get("evaluator", "auto")
+                    validation_neighbors = validation_runtime.get("neighbors", "auto")
                     first = frames[0].copy()
-                    calculator = self.ase_calculator(evaluator="auto")
+                    calculator = self.ase_calculator(
+                        evaluator=validation_evaluator, neighbors=validation_neighbors)
                     first.calc = calculator
                     if "force_fd" in checks:
                         force = float(first.get_forces()[0, 0])
@@ -3161,14 +3386,16 @@ class LinearModel:
                     if "round_trip" in checks:
                         suffix = {"combined_scalar": ".ye3t", "density": ".pt",
                                   "tagged_cauchy_image": ".ye3t.json", "shell_density": ".ye3t.json"}.get(self.basis.source)
+                        if getattr(self.basis, "_compiler_scalar", False):
+                            suffix = ".ye3t.json"
                         if suffix is None:
                             raise ValueError("Configured round_trip has no supported scalar artifact.")
                         with tempfile.TemporaryDirectory(prefix="ye3t_fit_validate_") as directory:
                             saved = self.write(Path(directory) / ("model" + suffix))
                             restored = LinearModel.read(saved)
                             replay = first.copy()
-                            replay.calc = restored.ase_calculator(evaluator=(
-                                "auto" if self.basis.source == "shell_density" else "torch"))
+                            replay.calc = restored.ase_calculator(
+                                evaluator=validation_evaluator, neighbors=validation_neighbors)
                             if (abs(replay.get_potential_energy() - first.get_potential_energy()) > 1e-8 or
                                     not np.allclose(replay.get_forces(), first.get_forces(),
                                                     rtol=0, atol=1e-7) or
@@ -3177,7 +3404,7 @@ class LinearModel:
                                                     rtol=0, atol=1e-8)):
                                 raise ValueError("Configured round_trip validation failed.")
                         report["results"]["round_trip"] = {"passed": True}
-                if self.basis.source in {"combined_scalar", "shell_density"}:
+                if self.basis.source == "combined_scalar" or getattr(self.basis, "_compiler_scalar", False):
                     self._fitted["fit_metadata"]["configured_validation"] = report
                     self._fitted["fit_metadata"]["resolved_fit_config"] = request["resolved_fit_config"]
                     self._fitted["fit_metadata"]["resolved_fit_config_sha256"] = request["resolved_fit_config_sha256"]
@@ -3206,7 +3433,7 @@ class LinearModel:
                 self.basis.source == "density" and
                 getattr(self.basis, "_density_full_m", False)):
             raise ValueError("Full-M per-atom fitting requires a seven-section config with per_atom targets.")
-        if self.basis.source == "shell_density":
+        if getattr(self.basis, "_compiler_scalar", False):
             from .shell_linear import materialize_shell_basis
             materialize_shell_basis(self.basis)
         if self.basis._descriptor is None and self.basis.source != "combined_scalar":
@@ -3219,7 +3446,7 @@ class LinearModel:
             method = "ardregression"
         if method not in {"ridge", "linear_regression", "ols", "lasso", "ridgecv", "ardregression"}:
             raise ValueError("fit_method must be ridge, linear_regression, lasso, ridgecv, or ardregression.")
-        if self.basis.source == "shell_density":
+        if getattr(self.basis, "_compiler_scalar", False):
             from .shell_linear import fit_shell_model
             if method == "ridge" and sklearn_params:
                 raise ValueError("Ridge shell fitting does not accept sklearn_params.")
@@ -3703,7 +3930,7 @@ class LinearModel:
         return prediction
 
     def ase_calculator(self, *, backend=None, evaluator=None, neighbors=None, **kwargs):
-        if self.basis.source == "shell_density":
+        if getattr(self.basis, "_compiler_scalar", False):
             from .shell_linear import shell_calculator
             if self._fitted is None:
                 raise RuntimeError("Fit or read a shell model before constructing a calculator.")
@@ -4096,7 +4323,7 @@ class LinearModel:
             raise ValueError("Density fitted E0 metadata disagrees with the reference energies.")
 
     def write(self, path):
-        if self.basis.source == "shell_density":
+        if getattr(self.basis, "_compiler_scalar", False):
             if self._fitted is None:
                 raise RuntimeError("Fit a shell model before writing it.")
             from .shell_linear import write_shell_model
@@ -4257,12 +4484,17 @@ class LinearModel:
             model = cls(Basis._from_density_bundle(fitted, cutoff, type_map), reference_energies=refs)
         elif target.suffix == ".json":
             with target.open("rb") as handle:
-                payload_bytes = handle.read(_JSON_MODEL_MAX_BYTES + 1)
-            if len(payload_bytes) > _JSON_MODEL_MAX_BYTES:
-                raise ValueError(f"JSON model artifact exceeds the {_JSON_MODEL_MAX_BYTES} byte reader limit.")
+                file_size = os.fstat(handle.fileno()).st_size
+                if file_size > _JSON_MODEL_MAX_BYTES:
+                    raise ValueError(f"JSON model artifact exceeds the {_JSON_MODEL_MAX_BYTES} byte reader limit.")
+                # Size the read from the opened artifact; the limit can be much larger.
+                payload_bytes = handle.read(file_size + 1)
+                if len(payload_bytes) != file_size or os.fstat(handle.fileno()).st_size != file_size:
+                    raise ValueError("JSON model artifact size changed while reading.")
             payload = json.loads(payload_bytes, object_pairs_hook=_unique_json_object)
             del payload_bytes
-            if payload.get("schema") == "ye3t_methods_shell_linear_v1":
+            if payload.get("schema") in {"ye3t_methods_shell_linear_v1", "ye3t_methods_compiler_scalar_linear_v1",
+                                         "ye3t_methods_shell_linear_v2", "ye3t_methods_compiler_scalar_linear_v2"}:
                 from .shell_linear import read_shell_model
                 return read_shell_model(payload)
             if payload.get("schema") in {"ye3t_methods_density_full_m_per_atom_v1",
@@ -4388,7 +4620,15 @@ class LinearModel:
                 fitted = _read_legacy_composite(target)
                 model = cls(Basis._from_legacy_composite(fitted))
             else:
-                fitted = _load_tagged_cauchy_image_payload(payload)
+                # General V4 artifacts carry the compiler's stored proof.
+                # Ordinary loading checks its bindings and executable algebra;
+                # independent reconstruction remains an explicit diagnostic.
+                request = payload.get("compiler_artifact", {}).get("plan", {}).get(
+                    "report", {}).get("request", {})
+                validation = ("integrity" if request.get("schema") ==
+                              "ye3t_tagged_cauchy_general_request_v1" else "full")
+                fitted = _load_tagged_cauchy_image_payload(
+                    payload, compiler_validation=validation, _consume=True)
                 model = cls(Basis._from_tagged_model(fitted))
         else:
             raise ValueError("Expected a .pt, .phi.pt, .ye3t, or .ye3t.json model.")
@@ -4397,8 +4637,8 @@ class LinearModel:
         return model
 
     def export_lammps(self, path):
-        if self.basis.source == "shell_density":
-            raise ValueError("Shell-role linear models currently export with write() for ASE; LAMMPS shell radial execution is pending.")
+        if getattr(self.basis, "_compiler_scalar", False):
+            raise ValueError("Compiled scalar moment models export with write() for ASE; this radial/source path has no validated LAMMPS exporter.")
         if self._fitted is None:
             raise RuntimeError("Fit or read a model before export.")
         if self.basis.source == "tagged_carriers" or (
@@ -4455,13 +4695,13 @@ class LinearModel:
             ordinary_count = len(weights["ordinary"])
             coefficient = float(weights["ordinary"][int(index)] if int(index) < ordinary_count
                                 else weights["tagged_selected"][int(index) - ordinary_count])
-        elif self.basis.source == "density":
+        elif self.basis.source == "density" and not getattr(self.basis, "_compiler_scalar", False):
             coefficient = float(np.asarray(
                 self._fitted["beta"] if getattr(self.basis, "_density_full_m", False)
                 else self._fitted.weight)[int(index)])
         elif self.basis.source == "bar_phi":
             coefficient = float(self._fitted.bar_phi_weight.detach().cpu()[int(index)])
-        elif self.basis.source == "shell_density":
+        elif getattr(self.basis, "_compiler_scalar", False):
             weights = self._fitted["beta"].reshape(len(self.basis.elements), len(self.labels))
             coefficient = {name: float(weights[k, int(index)]) for k, name in enumerate(self.basis.elements)}
         else:
