@@ -31,14 +31,17 @@ config = {
     'basis': {
         'single_factors': {
             'species': ['Li', 'Na'],
-            'radial': {'family': 'pace_chebexp_cos', 'cutoff_A': 4.0, 'cutoff_width_A': 0.01, 'lambda': 0.25},
+            'radial': {'family': 'pace_chebexp_cos', 'cutoff_A': 4.0, 'cutoff_width_A': 0.01, 'lambda': 0.25,
+                'bonds': {
+                    'Li-Li': {'cutoff_A': 4.0, 'cutoff_width_A': 0.01, 'lambda': 0.25},
+                    'Li-Na': {'cutoff_A': 4.0, 'cutoff_width_A': 0.01, 'lambda': 0.25},
+                    'Na-Na': {'cutoff_A': 4.0, 'cutoff_width_A': 0.01, 'lambda': 0.25}
+                }},
             'chemical': {'kind': 'fixed_embedding', 'species_order': ['Li', 'Na'], 'matrix': [[1.0], [0.0]]},
         },
         'tensor_product': {'kind': 'density'},
         'catalogue': {
-            'ranks': [1, 2, 3, 4],
             'nmax_per_rank': {1: 3, 2: 2, 3: 2, 4: 2},
-            'lmax_per_rank': {1: 0, 2: 2, 3: 1, 4: 1},
             'source_block_partitions_by_rank': {1: [[1]], 2: [[2], [1, 1]], 3: [[3], [2, 1]], 4: [[4]]},
         },
     },

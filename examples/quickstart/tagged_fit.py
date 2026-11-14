@@ -39,7 +39,8 @@ config = {
     'basis': {
         'single_factors': {
             'species': ['Ni'],
-            'radial': {'family': 'shifted_jacobi', 'cutoff_A': 4.8},
+            'radial': {'family': 'shifted_jacobi', 'cutoff_A': 4.8,
+                       'bonds': {'Ni-Ni': {'cutoff_A': 4.8}}},
             'chemical': {'kind': 'explicit'},
         },
         'tensor_product': {
@@ -47,9 +48,8 @@ config = {
             'tag_counts_per_rank': {1: [1], 2: [2], 3: [2], 4: [2], 5: [2], 6: [2], 7: [2], 8: [2]},
         },
         'catalogue': {
-            'ranks': [1, 2, 3, 4, 5, 6, 7, 8],
+            # Ranks/angular limits inherit representation; radial counts are physical.
             'nmax_per_rank': {1: 4, 2: 3, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
-            'lmax_per_rank': {1: 0, 2: 4, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
             'source_block_partitions_by_rank': {
                 1: [[1]],
                 2: [[2], [1, 1]],
@@ -73,7 +73,7 @@ config = {
         },
     },
     'runtime': {
-        'evaluator': 'native_cpu',
+        'evaluator': 'native_cpu',  # Also 'torch' or 'auto'.
         'neighbors': 'ase',
         'cache': {'mode': 'auto'},
         'dtype': 'float64',

@@ -735,6 +735,10 @@ TaggedCauchyModel TaggedCauchyModel::load(const std::string &supplied_path)
                           "source_product_algebra.normalized_support.support_id"))
       fail("model.source_binding.payload",
            "source family or support differs from the compiler artifact");
+    // TODO(LINEAR-CHEB-C2): bind the existing C2 Chebyshev family, cubic envelope
+    // and recurrence/derivatives through this reader and the CPU evaluator.
+    // Keep Jacobi artifacts intact; qualify the matching LAMMPS export too.
+    // Require force/stress agreement, empty-support zeros and matched timings.
     if (scalar_string(source["radial_coordinate"],
                       "model.source_binding.payload.radial_coordinate") != "x=r/r_c" ||
         scalar_string(source["radial_measure"], "model.source_binding.payload.radial_measure") !=
@@ -743,9 +747,13 @@ TaggedCauchyModel TaggedCauchyModel::load(const std::string &supplied_path)
       fail("model.source_binding.payload", "unsupported radial coordinate, measure, or envelope");
     const YAML::Node source_certificate = source["certificate"];
     require_mapping(source_certificate, "model.source_binding.payload.certificate");
-    if (source_certificate.size() != 4)
+    const bool has_occurrence_support = static_cast<bool>(source["occurrence_support"]);
+    if (source_certificate.size() != (has_occurrence_support ? 5 : 4))
       fail("model.source_binding.payload.certificate",
            "expected the complete V3 source certificate");
+    if (has_occurrence_support && !boolean_value(source_certificate["distinct_occurrence_support"],
+            "model.source_binding.payload.certificate.distinct_occurrence_support"))
+      fail("model.source_binding.payload.certificate", "uncertified occurrence support");
     if (!boolean_value(source_certificate["passed"],
                        "model.source_binding.payload.certificate.passed") ||
         !boolean_value(source_certificate["cutoff_value_and_first_derivative_zero_exact"],
@@ -1282,6 +1290,35 @@ TaggedCauchyModel TaggedCauchyModel::load(const std::string &supplied_path)
                                                      : "model.real_moment_program";
 
   result.feature_count = integer(program["feature_count"], program_path + ".feature_count", 0);
+  if (physical_image_v3 && source["occurrence_support"]) {
+    const std::string path = "model.source_binding.payload.occurrence_support";
+    const YAML::Node support = source["occurrence_support"];
+    if (scalar_string(support["schema"], path + ".schema") != "ye3t_distinct_occurrence_support_v1")
+      fail(path, "unsupported occurrence-support schema");
+    require_sequence(support["species_order"], path + ".species_order");
+    if (support["species_order"].size() != result.species_order.size())
+      fail(path, "occurrence-support species width differs");
+    for (std::size_t index = 0; index < result.species_order.size(); ++index)
+      if (scalar_string(support["species_order"][index], path) != result.species_order[index])
+        fail(path, "occurrence-support species order differs");
+    const YAML::Node rows = support["alternatives_per_feature"];
+    require_sequence(rows, path + ".alternatives_per_feature");
+    if (rows.size() != static_cast<std::size_t>(result.feature_count))
+      fail(path, "occurrence-support feature width differs");
+    for (const auto &alternatives : rows) {
+      require_sequence(alternatives, path);
+      if (alternatives.size() == 0) fail(path, "a feature has no occurrence alternative");
+      std::vector<std::vector<int>> feature;
+      for (const auto &row : alternatives) {
+        require_sequence(row, path);
+        if (row.size() != result.species_order.size()) fail(path, "invalid occurrence-count width");
+        std::vector<int> counts;
+        for (const auto &count : row) counts.push_back(integer(count, path, 0));
+        feature.push_back(std::move(counts));
+      }
+      result.occurrence_support.push_back(std::move(feature));
+    }
+  }
   const int program_tag_count = integer(program["tag_count"], program_path + ".tag_count", 0);
   if (program_tag_count != result.tag_count)
     fail(program_path + ".tag_count", "tag_count differs from the top-level model.tag_count");
@@ -1823,6 +1860,11 @@ double TaggedCauchyModel::memory_usage() const
   bytes += zbl_pairs.capacity() * sizeof(TaggedCauchyZBLPair);
   bytes += beta.capacity() * sizeof(std::vector<double>);
   for (const auto &species_beta : beta) bytes += species_beta.capacity() * sizeof(double);
+  bytes += occurrence_support.capacity() * sizeof(std::vector<std::vector<int>>);
+  for (const auto &alternatives : occurrence_support) {
+    bytes += alternatives.capacity() * sizeof(std::vector<int>);
+    for (const auto &counts : alternatives) bytes += counts.capacity() * sizeof(int);
+  }
   bytes += real_forms.capacity() * sizeof(TaggedCauchyRealForm);
   for (const auto &form : real_forms) {
     bytes += form.real_form_id.capacity() + 1;

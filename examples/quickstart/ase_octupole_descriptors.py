@@ -36,14 +36,15 @@ config = {
                 'cutoff_A': 4.638049165633364,
                 'cutoff_width_A': 0.01,
                 'lambda': 0.7928781217554153,
+                'bonds': {
+                    'Ni-Ni': {'cutoff_A': 4.638049165633364, 'cutoff_width_A': 0.01, 'lambda': 0.7928781217554153}
+                },
             },
             'chemical': {'kind': 'explicit'},
         },
         'tensor_product': {'kind': 'density'},
         'catalogue': {
-            'ranks': [1, 2, 3, 4],
             'nmax_per_rank': {1: 3, 2: 2, 3: 2, 4: 2},
-            'lmax_per_rank': {1: 3, 2: 3, 3: 2, 4: 2},
             'source_block_partitions_by_rank': {1: [[1]], 2: [[1, 1]], 3: [[3], [2, 1]], 4: [[3, 1]]},
         },
     },

@@ -40,8 +40,10 @@ Use ASE units: positions and cutoffs in Angstrom, total energies in eV, forces
 in eV/Angstrom and stresses in eV per cubic Angstrom. The energy target is the
 total structure energy; ``physical_mse`` divides its residual by the atom count
 inside the fitting objective. Force targets have shape ``(number_of_atoms, 3)``.
-Stress targets have shape ``(6,)`` with ASE Voigt order ``xx, yy, zz, yz, xz, xy``
-and use the ASE sign convention, positive for tension.
+Stress targets may be symmetric ``(3, 3)`` tensors or ``(6,)`` arrays in ASE
+Voigt order ``xx, yy, zz, yz, xz, xy``. Shape detection and matrix-to-Voigt
+conversion occur during target preparation. Both use the ASE sign convention,
+positive for tension. Unused stress fields do not obstruct energy/force fitting.
 
 ``targets.energy``, ``targets.forces`` and ``targets.stress`` select the stored
 field names. Energy and stress are read from ``Atoms.info`` or stored calculator
@@ -61,12 +63,19 @@ their physical radial/chemical functions remain distinct. Angular l and
 retained tag/shell roles remain separate labels. A rank map with eta_max=N
 leaves all equality patterns available.
 
-``basis.catalogue.nmax_per_rank`` and ``lmax_per_rank`` select actual physical
-input channels. Their radial-index conventions are determined by the configured
-radial family. ``retained_max_per_rank`` optionally bounds retained tags or
+Set ranks in ``representation.ranks`` and angular limits in
+``representation.uncoupled_factor_inputs.l_max_per_rank``. The physical catalogue
+inherits both. ``basis.catalogue.nmax_per_rank`` selects radial channels; its
+index convention is determined by the radial family. Existing explicit
+``catalogue.ranks`` and ``lmax_per_rank`` remain available for component-specific
+subsets within these representation limits. An excess angular limit raises an
+error before compilation for canonical ``eta_max_per_rank`` inputs.
+``retained_max_per_rank`` optionally bounds retained tags or
 occupied non-background shell roles; it does not replace the total shell count.
 Legacy ``eta_count_per_rank`` retains its historical capacity-hint meaning in
-old inputs and artifacts. It is not an alias for eta_max.
+old inputs and artifacts, including the reported expansion of legacy angular
+hints. It is not an alias for eta_max. Updated quickstarts use eta_max and the
+single authoritative angular setting.
 
 Catalogue inspection obtains compiler-owned admissibility/count information
 without opening the coefficient cache. Reports distinguish formal counts from
@@ -81,6 +90,51 @@ all chemical combinations within the remaining limits. The new
 selected rank-three through rank-eight content for H/C/O/S/K. Central species
 retain separate fitted coefficients. Its companion synthetic data generator
 is an installation fixture, not a chemical reference potential.
+
+Bond-dependent radial settings
+------------------------------
+
+``basis.single_factors.radial.bonds`` provides symmetric species-pair settings.
+An ``H-O`` entry also supplies ``O-H``. For distinct center-to-neighbor settings,
+use ``directed_bonds`` instead; the two fields cannot be combined. Global radial
+parameters remain optional defaults for omitted pair fields. With no pair table,
+the global-only input remains supported. A fully specified pair table needs no
+global defaults. Unknown species, misspelled fields, conflicting symmetric
+entries and invalid radii fail during resolution.
+
+For example, the radial section of an ordinary-density ChebExpCos input is:
+
+.. code-block:: python
+
+   "radial": {
+       "family": "pace_chebexp_cos",
+       "cutoff_A": 5.0, "cutoff_width_A": 0.3, "lambda": 0.8,
+       "bonds": {
+           "H-H": {"cutoff_A": 3.0, "lambda": 0.7},
+           "H-O": {"cutoff_A": 4.0, "lambda": 1.0},
+           "O-O": {"cutoff_A": 5.0, "cutoff_width_A": 0.4, "lambda": 0.9},
+       },
+   }
+
+These are editable illustration values, not optimized chemical parameters.
+Shifted-Jacobi tagged/density and shell-density sources accept pair cutoffs;
+ChebExpCos additionally accepts pair-specific ``lambda`` and ``cutoff_width_A``.
+Neighbor search uses the maximum resolved pair cutoff. Pair parameters remain
+attached to physical species when an embedding is used. They are saved with the
+model and enter physical-cache identities; abstract coupling tables remain
+reusable across radial choices.
+
+Shell window centers and widths remain shared in the dimensionless coordinate
+``r / pair_cutoff``. Their physical distances consequently scale with the pair
+cutoff. Pair-specific window shapes are not supported by this scalar interface;
+unsupported overrides raise errors. Shell settings and their normalized source
+plan remain visible in the radial configuration.
+
+The tagged multispecies quickstart supports ``runtime.evaluator="native_cpu"``
+or ``"torch"`` with ``neighbors="ase"`` through fitting, scoring and reload.
+Torch evaluation does not require the tagged native library. Shell evaluation
+uses its existing ``auto``/``native``/``torch`` choices. Multispecies ChebExpCos
+uses Torch; unsupported native configurations fail explicitly.
 
 Fitting and reuse
 ----------------
@@ -119,6 +173,94 @@ prepared-model cache version two stores compressed opaque model data, avoiding
 repeated JSON-string escaping of the complete export. Immutable native handles
 are retained across changed structures. A new source definition still pays
 its first coefficient-construction cost.
+
+Empty tagged assignments
+------------------------
+
+Tagged coordinates retain their distinct-tag requirements in the compiler
+catalogue. A valid coordinate can nevertheless have no assignments in a
+particular environment: two H tags require two H occurrences inside the actual
+center--H cutoff. Occurrences distinguish periodic images of the same atom.
+Several factors assigned to one tag still require only one occurrence.
+
+The compiled object supplies a compact, cached occurrence inventory. Torch and
+native CPU evaluation use it to return exactly zero values and position/strain
+derivatives when every contributing assignment is absent. This is a discrete
+support test, independent of radial values or feature magnitude. Genuine small
+features remain intact. Pooled factors may share occurrences with tags, so rank
+is not used as a distinct-neighbor requirement. Coordinates combining several
+constructions retain their alternative requirements separately.
+
+Requirements are prepared once and cached with the source. Geometry evaluation
+counts eligible occurrences once per center and species; it does not revalidate
+coupling paths. Counts cannot be fixed at basis construction because atoms can
+cross pair cutoffs. A neighbor list with a skin can remain unchanged during
+such a crossing. Reuse of counts must therefore track actual cutoff membership,
+not just neighbor-list rebuilds. Repeated requirement vectors share runtime
+storage. These are source requirements, not extra learned channels or metadata
+to copy onto every hidden state.
+
+This correction preserves valid feature labels, coefficients and the chosen
+regression penalty. Training-only scaling remains an optional conditioning and
+regularization choice; it is not responsible for enforcing these exact zeros.
+Other cancellations in populated environments can still have floating-point
+roundoff. The guard does not classify every small value as an exact zero.
+
+Existing V3/V4 artifacts loaded through the Python model interface receive the
+derived inventory without changing their coefficient coordinates. Re-export
+them and rebuild the native library/plugin to use the correction outside
+Python. Loading an old JSON directly with a native executable retains that
+file's older behavior. The extended source certificate causes older native
+readers to reject corrected exports instead of ignoring the new requirement.
+Current Kokkos evaluation rejects this extension; use the CPU evaluator for
+corrected exports. Historical V2 evaluator behavior remains unchanged.
+
+The shared retained-tag source also supports
+``chebyshev_c2_origin_regular_v1`` with exact product algebra and a C2 cutoff
+envelope. Focused tests cover both reference and native polynomial execution,
+empty-support values and first/second derivatives, and populated controls.
+The compact pooled tagged linear fitting/export adapter currently still
+requires shifted Jacobi. Enabling Chebyshev in that adapter requires carrying
+its existing source definition through configuration, saved source plans and
+native export; changing only the radial family string is insufficient.
+Chebyshev C2 and PACE ChebExpCos are different radial families.
+
+.. _linear-cheb-c2:
+
+Deferred integration: LINEAR-CHEB-C2
+-----------------------------------
+
+Status: deferred by the user on 2026-11-13 so canonical coefficient remediation
+and standardization can finish first. The interrupted integration step performed
+inspection only. Existing Chebyshev retained-source tests do not establish
+support in the pooled tagged linear quickstart or its LAMMPS export.
+
+The implementation must reuse the existing Chebyshev C2 radial/product algebra
+and shared rotation/permutation couplings. Required work:
+
+* **YE3T:** propagate the source family through ``_general_request``,
+  ``_general_payload``, source inventory validation and cache identities in
+  ``couplings/tagged_cauchy_general.py``. Preserve existing Jacobi coordinates
+  and artifact identities wherever their content is unchanged.
+* **YE3T Methods:** connect the existing family through standardized config,
+  pooled tagged descriptor construction, source plans, analytic derivatives,
+  fitting, save/load, and the native CPU reader/evaluator. Update the editable
+  multispecies tagged quickstart and document the available family choices.
+* **YE3T LAMMPS:** propagate the qualified native source-plan reader and radial
+  evaluator changes, preserving licenses and historical tagged-model behavior.
+  Execute the exported model; successful serialization alone is insufficient.
+
+Acceptance requires independent two-/four-factor product checks, valid and
+empty supports, tiny genuine nonzero features, pair cutoffs and periodic
+images, force/stress derivatives, dictionary/serialized config agreement,
+fit/reload, cache separation between families, and actual native/LAMMPS
+energy-force agreement. Protect existing Jacobi predictions and fast-path
+performance with matched measurements. Preserve the compact occurrence
+inventory; do not copy it onto learned hidden states.
+
+No new rotation/permutation constructor is required. PACE ChebExpCos and
+unqualified GPU deployment are separate items. Search ``LINEAR-CHEB-C2`` in
+the three repositories for the implementation entry points.
 
 Deployment and compatibility
 ----------------------------

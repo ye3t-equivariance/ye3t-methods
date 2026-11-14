@@ -4,6 +4,23 @@ Use `multispecies_tagged_fit.py` for H/C/O/S/K data, or edit its visible species
 catalogue and target fields for another system. It contains the complete
 seven-section configuration. Energies are in eV and forces in eV/Angstrom.
 
+Edit `basis.single_factors.radial.bonds` for pair cutoffs. `H-O` also defines
+`O-H`; use `directed_bonds` instead for asymmetric center/neighbor settings.
+Global `cutoff_A` is the fallback for omitted pairs. The package resolves the
+complete table and uses its maximum for neighbor searches. ChebExpCos examples
+also expose per-pair `lambda` and `cutoff_width_A`. Shell window centers/widths
+are shared in `r / pair_cutoff`, with pair cutoffs exposed separately.
+
+Ranks and angular limits are specified once in `representation`; the physical
+catalogue inherits them. `nmax_per_rank` controls physical radial counts,
+whereas `eta_max_per_rank` controls repeated-index patterns.
+
+Use `runtime.evaluator="torch"` with `neighbors="ase"` when native extensions
+are unavailable, or `native_cpu` for the faster tagged evaluator. Reload and
+scoring follow the same config. Both accept symmetric 3×3 stresses or ASE Voigt
+arrays `(xx, yy, zz, yz, xz, xy)` in eV/Angstrom³. To fit stress, supply its
+`targets.stress` field name and an explicit `model.fit.weights.stress`.
+
 ```bash
 export YE3T_TRAINING_DATA=/path/to/training.extxyz
 export YE3T_WORKFLOW_ROOT=/path/to/results
@@ -16,6 +33,10 @@ fits training-normalized ridge, scores held-out structures, saves/reloads the
 model and writes a YE3T LAMMPS potential and input. Change `targets.energy` and
 `targets.forces` to the names in your dataset. The demonstration uses an 80/20
 file-order split; choose a scientifically appropriate split for real data.
+The multispecies example keeps `fit_E0=False`: a fixed-composition trajectory
+cannot determine separate elemental offsets. Supply known offsets under
+`model.reference_energy.per_species_E0_eV`; enable fitting only when the training
+compositions determine the requested offsets independently.
 
 For an installation test without reference data:
 

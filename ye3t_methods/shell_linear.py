@@ -18,7 +18,7 @@ from ase.calculators.calculator import Calculator, all_changes
 from ase.neighborlist import neighbor_list
 
 from ye3t import couplings, YE3TRepresentation
-from .config import BasisResolution, CoupledFactorCataloguePreview, _keys, _rank_map
+from .config import BasisResolution, CoupledFactorCataloguePreview, _keys, _rank_map, _radial_config, _catalogue_limits
 from .atomistic.tagged_cauchy_carriers import _TaggedCauchyOccurrenceSource
 
 
@@ -128,9 +128,13 @@ def resolve_shell_basis(config, representation, runtime):
     if factors.get("chemical", {"kind": "explicit"}) != {"kind": "explicit"}:
         raise ValueError("Scalar moment linear models currently require explicit chemistry.")
     radial = factors["radial"]
-    _keys(radial, {"family", "cutoff_A", "shells", "orthogonalization", "include_background"}
-          if shell else {"family", "cutoff_A"}, "radial")
-    cutoff = float(radial["cutoff_A"])
+    _keys(radial, {"family", "cutoff_A", "bonds", "directed_bonds", "shells", "orthogonalization", "include_background"}
+          if shell else {"family", "cutoff_A", "bonds", "directed_bonds"}, "radial")
+    # Cutoffs only rescale physical radii. Shell windows and the compiler's
+    # normalized shell transform remain shared in dimensionless r/r_cut.
+    radial_cutoffs = _radial_config({"family": "shifted_jacobi", **{
+        key: radial[key] for key in ("cutoff_A", "bonds", "directed_bonds") if key in radial}}, species)
+    cutoff = radial_cutoffs["cutoff_A"]
     if not np.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("Scalar moment cutoff_A must be finite and positive.")
     if (representation.group != "O3" or representation.subspace != "full"
@@ -143,11 +147,11 @@ def resolve_shell_basis(config, representation, runtime):
     catalogue = deepcopy(config["catalogue"])
     _keys(catalogue, {"ranks", "nmax_per_rank", "lmax_per_rank", "max_source_blocks",
         "source_block_partitions_by_rank", "shell_occupancies_by_rank", "source_contents_by_rank"}, "catalogue")
-    ranks = tuple(catalogue["ranks"])
+    ranks, lmax = _catalogue_limits(catalogue, representation)
     if ranks != tuple(representation.ranks):
         raise ValueError("Scalar moment catalogue ranks must match representation.ranks.")
     nmax = _rank_map(catalogue["nmax_per_rank"], ranks, "nmax_per_rank", 1)
-    lmax = _rank_map(catalogue["lmax_per_rank"], ranks, "lmax_per_rank", 0)
+    catalogue.update(ranks=list(ranks), lmax_per_rank=lmax)
     capacity = representation.to_dict()["uncoupled_factor_inputs"]
     for rank in ranks:
         if (("eta_count_per_rank" in capacity
@@ -193,6 +197,8 @@ def resolve_shell_basis(config, representation, runtime):
     if not report["multiplet_count"] or report["physical_image_rank"] != report["multiplet_count"]:
         raise ValueError("Scalar moment basis needs a nonempty independent physical scalar image.")
     payload = {"source": source_kind, "species": species, "cutoff_A": cutoff,
+        **({"pair_cutoffs_A": {key: row["cutoff_A"] for key, row in radial_cutoffs["pair_parameters"].items()}}
+           if "pair_parameters" in radial_cutoffs else {}),
         "representation": representation.to_dict(), "request": request,
         "runtime": {"device": device, "dtype": "float64", "evaluator": evaluator, "neighbors": "ase"},
         "components": [{"name": source_kind, "kind": source_kind}],
@@ -288,6 +294,7 @@ def bind_shell_runtime(basis, plan):
         raise ArithmeticError("Scalar moment coefficient count differs from the independent plan.")
     device = basis._resolved["runtime"]["device"]
     source = _TaggedCauchyOccurrenceSource(plan["schedules"], basis.elements, basis.cutoff,
+        pair_cutoffs_A=basis._resolved.get("pair_cutoffs_A"),
         backend="reference" if basis.backend == "torch" else "native", dtype=torch.float64).to(device)
     basis._descriptor = source
     basis._labels = tuple(labels)

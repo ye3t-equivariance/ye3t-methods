@@ -36,3 +36,12 @@ yaml-cpp package instead. The output is
 `YE3T_NATIVE_CPU=ON` to use host CPU instructions, or `YE3T_ENABLE_IPO=ON` for
 interprocedural optimization. The build requires C++17; it does
 not require LAMMPS.
+
+Tagged V3/V4 exports containing `occurrence_support` require the updated native
+library. It uses compiler-provided distinct-occurrence counts to skip exactly
+absent feature contributions and their derivatives. Rebuild after updating
+Methods; an older library rejects the extended source certificate. Load and
+re-export older models through the Python model interface to add this metadata.
+The paired LAMMPS CPU changes and qualification are recorded in
+`ye3t-lammps/doc/occurrence_support_20261113.md` in the workspace. The existing
+GPL source headers and bundled third-party licenses continue to apply.

@@ -299,6 +299,10 @@ def tagged_cauchy_source_plan(
             "runtime_gram_solve": False,
         },
     }
+    body["occurrence_support"] = compiled.occurrence_support()
+    # Older native readers reject this extended certificate instead of silently
+    # ignoring the exact empty-assignment behavior required by this source plan.
+    body["certificate"]["distinct_occurrence_support"] = True
     if body["schema"] == TAGGED_CAUCHY_SOURCE_PLAN_SCHEMA_V2:
         body["numerical_evaluation"] = {
             "schema": "ye3t_shifted_jacobi_three_term_v1",
@@ -445,6 +449,20 @@ def _validate_source_plan(source_plan, compiled, program):
         }.items()
     ):
         raise ValueError("Tagged-Cauchy source plan is uncertified.")
+    support = source_plan.get("occurrence_support")
+    if support is not None:
+        species = list(source_plan["species_order"])
+        rows = support.get("alternatives_per_feature", ())
+        if (certificate.get("distinct_occurrence_support") is not True
+                or support.get("schema") != "ye3t_distinct_occurrence_support_v1"
+                or list(support.get("species_order", ())) != species
+                or len(rows) != int(program["feature_count"])
+                or any(not alternatives or any(len(row) != len(species) or any(
+                    not isinstance(count, int) or count < 0 for count in row)
+                    for row in alternatives) for alternatives in rows)):
+            raise ValueError("Invalid compiler occurrence-support binding.")
+    elif certificate.get("distinct_occurrence_support"):
+        raise ValueError("The source plan is missing its occurrence-support inventory.")
     if _jsonable(source_plan["real_forms"]) != _jsonable(
         compiled.payload["real_forms"]
     ):
@@ -534,6 +552,12 @@ class TaggedCauchyImageEvaluator:
         self.source_plan = _validate_source_plan(
             source_plan, self.compiled, self.program
         )
+        if "occurrence_support" not in self.source_plan:
+            # Upgrade old artifacts without changing their coefficients/labels.
+            body = {key: value for key, value in self.source_plan.items() if key != "source_plan_hash"}
+            body["occurrence_support"] = self.compiled.occurrence_support()
+            body["certificate"] = {**body["certificate"], "distinct_occurrence_support": True}
+            self.source_plan = {**body, "source_plan_hash": _payload_hash(body)}
         self.channels = tuple(self.source_plan["channels"])
         self.species_order = tuple(self.source_plan["species_order"])
         self.type_map = {name: index for index, name in enumerate(self.species_order)}
@@ -542,6 +566,11 @@ class TaggedCauchyImageEvaluator:
             self.source_plan["schema"] == TAGGED_CAUCHY_SOURCE_PLAN_SCHEMA_V2
         )
         self.feature_count = int(self.program["feature_count"])
+        alternatives = self.source_plan["occurrence_support"]["alternatives_per_feature"]
+        self._support_requirements = tuple(sorted({tuple(row) for rows in alternatives for row in rows}))
+        group_indices = {row: index for index, row in enumerate(self._support_requirements)}
+        self._support_groups = tuple(tuple(group_indices[tuple(row)] for row in rows) for rows in alternatives)
+        self._support_tensor_cache = {}
         self._component_offsets = []
         offset = 0
         for channel in self.channels:
@@ -717,6 +746,39 @@ class TaggedCauchyImageEvaluator:
             derivatives[:, begin:end, :] = derivative * mask.reshape(-1, 1, 1)
         return values, derivatives
 
+    def _feature_support(self, centers, displacements, neighbor_types, atom_count, atom_types):
+        """Empty distinct-assignment sums are exact zero, including derivatives.
+
+        Each edge is a distinct physical occurrence, including its periodic
+        image. Test species and cutoff membership, never radial/angular values.
+        Pooled factors share occurrences with tags; the compiler accounts for
+        that distinction in the minimum counts.
+        """
+        displacements = torch.as_tensor(displacements, device=centers.device)
+        neighbor_types = torch.as_tensor(neighbor_types, dtype=torch.long, device=centers.device)
+        cutoff = displacements.new_full((len(centers),), self.cutoff)
+        pairs = self.source_plan.get("pair_cutoffs_A")
+        if pairs is not None:
+            atom_types = torch.as_tensor(atom_types, dtype=torch.long, device=centers.device)
+            table = displacements.new_tensor([[pairs[left+"-"+right] for right in self.species_order]
+                                              for left in self.species_order])
+            cutoff = table[atom_types[centers], neighbor_types]
+        inside = torch.linalg.norm(displacements, dim=1) < cutoff
+        counts = torch.zeros((atom_count * len(self.species_order),), dtype=torch.long, device=centers.device)
+        counts.index_add_(0, centers * len(self.species_order) + neighbor_types, inside.to(torch.long))
+        counts = counts.reshape(atom_count, len(self.species_order))
+        if centers.device not in self._support_tensor_cache:
+            requirements = torch.tensor(self._support_requirements, dtype=torch.long, device=centers.device)
+            single = all(len(groups) == 1 for groups in self._support_groups)
+            indices = (torch.tensor([groups[0] for groups in self._support_groups],
+                                   dtype=torch.long, device=centers.device) if single else None)
+            self._support_tensor_cache[centers.device] = (requirements, indices)
+        requirements, indices = self._support_tensor_cache[centers.device]
+        available = (counts[:, None, :] >= requirements[None, :, :]).all(dim=-1)
+        if indices is not None:
+            return available.index_select(1, indices)
+        return torch.stack([available[:, groups].any(dim=-1) for groups in self._support_groups], dim=-1)
+
     def evaluate_edge_list(self, edge_index, displacements, neighbor_types, atom_count, atom_types=None,
                            *, derivatives=True):
         edge_index = torch.as_tensor(
@@ -733,6 +795,7 @@ class TaggedCauchyImageEvaluator:
         source_derivatives = source_derivatives[:, self._density_flat, :]
         source_count = len(self._density_flat)
         centers = edge_index[0]
+        support = self._feature_support(centers, displacements, neighbor_types, atom_count, atom_types)
         moments = source_values.new_zeros((atom_count, source_count))
         if int(centers.numel()):
             moments.index_add_(0, centers, source_values)
@@ -742,6 +805,7 @@ class TaggedCauchyImageEvaluator:
             forward = self._forward_table
             reverse = self._derivative_table
             features = symmetric_power_monomial_contraction(moments, *forward[:4], backend="native")
+            features = features.masked_fill(~support, 0.0)
             if not derivatives:
                 return features, None
             derivatives = symmetric_power_monomial_contraction(moments, *reverse[:4], backend="native")
@@ -754,6 +818,7 @@ class TaggedCauchyImageEvaluator:
                     edge_feature_derivative[:, feature] = torch.einsum("es,esd->ed",
                         derivatives.index_select(1, indices).index_select(0, centers),
                         source_derivatives.index_select(1, sources))
+            edge_feature_derivative = edge_feature_derivative.masked_fill(~support[centers, :, None], 0.0)
             return features, edge_feature_derivative
 
         features = source_values.new_zeros((atom_count, self.feature_count))
@@ -765,6 +830,7 @@ class TaggedCauchyImageEvaluator:
                 float(term["coefficient"]) * value
             )
 
+        features = features.masked_fill(~support, 0.0)
         if not derivatives:
             return features, None
 
@@ -778,6 +844,7 @@ class TaggedCauchyImageEvaluator:
             adjoint[:, int(term["feature_index"]), int(term["source_index"])] += (
                 float(term["coefficient"]) * value
             )
+        adjoint = adjoint.masked_fill(~support[:, :, None], 0.0)
         if int(centers.numel()):
             edge_feature_derivative = torch.einsum(
                 "efs,esd->efd", adjoint.index_select(0, centers), source_derivatives
@@ -800,9 +867,22 @@ class TaggedCauchyImageEvaluator:
             cell_tensor = torch.as_tensor(
                 cell, dtype=positions.dtype, device=positions.device
             )
-        src, dst, displacement, _distance = directed_edges_all_images_bruteforce(
-            positions, self.cutoff, cell=cell_tensor, pbc=pbc
-        )
+        if getattr(self, "neighbors", "auto") == "ase":
+            from ase import Atoms
+            from ase.neighborlist import neighbor_list
+            atoms = Atoms(positions=positions.detach().cpu().numpy(),
+                          cell=None if cell_tensor is None else cell_tensor.detach().cpu().numpy(),
+                          pbc=False if pbc is None else pbc)
+            src, dst, shifts = neighbor_list("ijS", atoms, self.cutoff, self_interaction=False)
+            src = torch.as_tensor(src, dtype=torch.long, device=positions.device)
+            dst = torch.as_tensor(dst, dtype=torch.long, device=positions.device)
+            displacement = positions[dst] - positions[src]
+            if cell_tensor is not None:
+                displacement = displacement + positions.new_tensor(shifts) @ cell_tensor
+        else:
+            src, dst, displacement, _distance = directed_edges_all_images_bruteforce(
+                positions, self.cutoff, cell=cell_tensor, pbc=pbc
+            )
         edge_index = torch.stack((src, dst))
         neighbor_types = atom_types.index_select(0, dst)
         values, edge_derivatives = self.evaluate_edge_list(
@@ -933,7 +1013,7 @@ class TaggedCauchyImageLinearModel:
         Inputs:
             ``backend`` is ``reference``, ``native_polynomial``, or
             ``native_cpu``. The latter uses the standalone LAMMPS CPU kernel.
-            ``neighbors`` selects auto, ASE, or matscipy for native CPU.
+            ``neighbors`` selects auto or ASE; native CPU also supports matscipy.
         Outputs:
             An ASE calculator with energy, atomic energies, forces, and stress.
         Does not:
@@ -942,8 +1022,8 @@ class TaggedCauchyImageLinearModel:
 
         if backend not in {"reference", "native_polynomial", "native_cpu"}:
             raise ValueError("Tagged ASE backend must be reference, native_polynomial, or native_cpu.")
-        if backend != "native_cpu" and neighbors != "auto":
-            raise ValueError("Explicit neighbors selection requires the native_cpu tagged evaluator.")
+        if backend != "native_cpu" and neighbors not in {"auto", "ase"}:
+            raise ValueError("Torch tagged evaluation supports auto or ase neighbors.")
         if backend == "native_cpu":
             from ye3t_methods.atomistic.tagged_cauchy_native import _TaggedCauchyNativeRuntime
 
@@ -958,6 +1038,7 @@ class TaggedCauchyImageLinearModel:
             self.evaluator.program, backend=requested,
             compiler_validation=self.evaluator.compiler_validation,
         )
+        evaluator.neighbors = neighbors
         model = TaggedCauchyImageLinearModel(evaluator, self.beta_by_species, self.offsets)
         model.reference_terms = dict(self.reference_terms)
         return YE3TTaggedCauchyCalculator(model)

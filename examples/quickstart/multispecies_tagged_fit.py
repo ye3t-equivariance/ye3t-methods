@@ -34,15 +34,30 @@ config = {
     "basis": {
         "single_factors": {
             "species": ["H", "C", "O", "S", "K"],
-            "radial": {"family": "shifted_jacobi", "cutoff_A": 5.0},
+            "radial": {
+                "family": "shifted_jacobi",
+                "cutoff_A": 5.0,  # Fallback for any pair omitted below; Angstrom.
+                # Editable starting values, not fitted chemical parameters.
+                # bonds is symmetric: H-O also supplies O-H. Use directed_bonds
+                # instead when center->neighbor parameters should differ.
+                "bonds": {
+                    "H-H": {"cutoff_A": 3.0}, "H-C": {"cutoff_A": 4.0},
+                    "H-O": {"cutoff_A": 4.0}, "H-S": {"cutoff_A": 4.5},
+                    "H-K": {"cutoff_A": 5.0}, "C-C": {"cutoff_A": 5.0},
+                    "C-O": {"cutoff_A": 4.5}, "C-S": {"cutoff_A": 5.0},
+                    "C-K": {"cutoff_A": 5.0}, "O-O": {"cutoff_A": 4.5},
+                    "O-S": {"cutoff_A": 5.0}, "O-K": {"cutoff_A": 5.0},
+                    "S-S": {"cutoff_A": 5.0}, "S-K": {"cutoff_A": 5.0},
+                    "K-K": {"cutoff_A": 5.0},
+                },
+            },
             "chemical": {"kind": "explicit"},
         },
         "tensor_product": {"kind": "tagged", "tag_counts_per_rank": {
             1: [0], 2: [0], 3: [2], 4: [2], 5: [2], 6: [2], 7: [2], 8: [2]}},
         "catalogue": {
-            "ranks": [1, 2, 3, 4, 5, 6, 7, 8],
+            # Ranks and angular limits come from representation below.
             "nmax_per_rank": {1: 3, 2: 2, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1},
-            "lmax_per_rank": {1: 0, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1},
             "source_block_partitions_by_rank": {
                 1: [[1]], 2: [[2], [1, 1]], 3: [[2, 1]], 4: [[2, 2]],
                 5: [[3, 2]], 6: [[4, 2]], 7: [[5, 2]], 8: [[6, 2]]},
@@ -70,15 +85,20 @@ config = {
             "l_max_per_rank": {1: 0, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1}},
         "intermediates": {"young_kappa": "all_valid", "block_rotation": {"policy": "all_valid"}},
     },
-    "runtime": {"evaluator": "native_cpu", "neighbors": "ase", "dtype": "float64",
+    "runtime": {"evaluator": "native_cpu",  # Or "torch" (no native extension), "auto".
+                "neighbors": "ase", "dtype": "float64",
                 "device": "cpu", "cache": {"mode": "auto"}},
     "model": {
         "kind": "linear",
         "fit": {"solver": "ridge", "objective": "physical_mse", "alpha": 1e-6,
                 "coefficient_penalty": "training_normalized", "weights": {"energy": 0.1, "forces": 1.0}},
-        "reference_energy": {"fit_E0": True,
+        # Fixed-composition trajectories cannot determine five independent E0s.
+        # Enter reference energies here; fit_E0=True needs varied compositions.
+        "reference_energy": {"fit_E0": False,
             "per_species_E0_eV": {"H": 0.0, "C": 0.0, "O": 0.0, "S": 0.0, "K": 0.0}},
     },
+    # To fit stress, set its field name and model.fit.weights["stress"].
+    # Both symmetric 3x3 tensors and ASE Voigt arrays are accepted (eV/A^3).
     "targets": {"energy": "energy", "forces": "forces", "stress": None},
     "validation": {"checks": ["round_trip"]},
 }
@@ -103,7 +123,8 @@ artifact = model.write(output / "model.ye3t.json")
 model.export_lammps(output / "model.lammps.ye3t.json")
 restored = LinearModel.read(artifact)
 atoms = structures[-1].copy()
-atoms.calc = restored.ase_calculator(evaluator="native_cpu", neighbors="ase")
+atoms.calc = restored.ase_calculator(evaluator=config["runtime"]["evaluator"],
+                                     neighbors=config["runtime"]["neighbors"])
 print("reloaded energy / eV", atoms.get_potential_energy())
 print("reloaded force shape", atoms.get_forces().shape)
 write(output / "atoms.data", atoms, format="lammps-data", atom_style="atomic",

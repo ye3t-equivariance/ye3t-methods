@@ -39,14 +39,15 @@ config = {
         "single_factors": {
             "species": ["Cu"],
             "radial": {"family": "pace_chebexp_cos", "cutoff_A": 3.5,
+                           'bonds': {
+                               'Cu-Cu': {'cutoff_A': 3.5, 'cutoff_width_A': 0.01, 'lambda': 0.79}
+                           },
                        "cutoff_width_A": 0.01, "lambda": 0.79},
             "chemical": {"kind": "explicit"},
         },
         "tensor_product": {"kind": "density"},
         "catalogue": {
-            "ranks": [1, 2, 3, 4],
             "nmax_per_rank": {1: 2, 2: 2, 3: 2, 4: 2},
-            "lmax_per_rank": {1: 1, 2: 1, 3: 1, 4: 1},
             "source_block_partitions_by_rank": {
                 1: [[1]], 2: [[1, 1]], 3: [[3]], 4: [[3, 1]],
             },
@@ -74,7 +75,7 @@ model.write(model_path)
 restored = LinearModel.read(model_path)
 
 atoms = read(config["metadata"]["evaluation_structure"])
-cutoff = config["basis"]["single_factors"]["radial"]["cutoff_A"]
+cutoff = basis.cutoff  # Maximum resolved pair cutoff for the LAMMPS neighbor list.
 
 prediction = restored.predict(atoms)["mean_real_tesseral"]
 np.savetxt(model_path.parent / "reference_real_tesseral.txt", prediction)

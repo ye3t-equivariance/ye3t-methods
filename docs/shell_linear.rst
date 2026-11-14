@@ -13,6 +13,12 @@ radial family. The editable publication example is
 ``examples/quickstart/shell_density_fit.py`` in ``ye3t-methods``.
 It uses the public representation, basis and model interfaces.
 
+Pair cutoffs use ``single_factors.radial.bonds`` (symmetric species pairs) or
+``directed_bonds`` (center-neighbor pairs), with ``cutoff_A`` as a global
+fallback. Shell centers and widths use ``r / pair_cutoff`` and are shared
+across pairs. Per-pair window shapes are currently rejected. Ranks and angular
+limits inherit the representation; radial counts remain in the catalogue.
+
 .. code-block:: python
 
    from ase.io import read

@@ -41,15 +41,16 @@ config = {
             'radial': {
                 'family': 'shell_filtered_chebyshev_c2_v1',
                 'cutoff_A': 4.6,
+                'bonds': {'Ni-Ni': {'cutoff_A': 4.6}},
+                # Window centers/width are in r / pair cutoff, shared across pairs.
                 'shells': {'kind': 'softmax_gaussian', 'centers': [0.4, 0.65, 0.85], 'width': 0.15},
                 'orthogonalization': {'scope': 'joint_source', 'factorization': 'cholesky'},
             },
         },
         'tensor_product': {'kind': 'shell_density'},
         'catalogue': {
-            'ranks': [1, 2, 3, 4],
+            # Ranks/angular limits inherit representation.
             'nmax_per_rank': {1: 2, 2: 2, 3: 1, 4: 1},
-            'lmax_per_rank': {1: 1, 2: 2, 3: 1, 4: 1},
             'max_source_blocks': 2,
         },
     },

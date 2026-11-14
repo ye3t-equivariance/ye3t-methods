@@ -86,7 +86,41 @@ def _rank_map(value, ranks, name, minimum):
     return result
 
 
-def _radial_config(raw):
+def _radial_config(raw, species=None):
+    # Pair entries override global defaults. Resolve once in species order;
+    # adapters consume the same directed table for evaluation and export.
+    if isinstance(raw, Mapping) and ("bonds" in raw or "directed_bonds" in raw):
+        if species is None or ("bonds" in raw and "directed_bonds" in raw):
+            raise ValueError("radial requires species and one of bonds or directed_bonds.")
+        field = "bonds" if "bonds" in raw else "directed_bonds"
+        overrides = raw[field]
+        if not isinstance(overrides, Mapping) or not overrides:
+            raise ValueError(f"radial.{field} must be a nonempty species-pair mapping.")
+        defaults = {key: value for key, value in raw.items() if key != field}
+        directed = {}
+        for key, values in overrides.items():
+            pair = key.split("-") if isinstance(key, str) else ()
+            if len(pair) != 2 or any(value not in species for value in pair):
+                raise ValueError(f"radial.{field}.{key}: use configured species as 'center-neighbor'.")
+            _keys(values, {"cutoff_A", "cutoff_width_A", "lambda"}, f"radial.{field}.{key}")
+            pairs = [tuple(pair)] if field == "directed_bonds" else {tuple(pair), tuple(reversed(pair))}
+            for left, right in pairs:
+                name = left + "-" + right
+                if name in directed and directed[name] != values:
+                    raise ValueError(f"Conflicting radial.bonds entries for {name}; use directed_bonds for asymmetric parameters.")
+                directed[name] = dict(values)
+        table = {}
+        for left in species:
+            for right in species:
+                key = left + "-" + right
+                try:
+                    table[key] = _radial_config({**defaults, **directed.get(key, {})})
+                except (KeyError, ValueError) as error:
+                    raise ValueError(f"radial.{field}.{key}: {error}; provide this pair or global defaults.") from error
+        resolved = dict(next(iter(table.values())))
+        resolved["cutoff_A"] = max(row["cutoff_A"] for row in table.values())
+        resolved["pair_parameters"] = table
+        return resolved
     _keys(raw, {"family", "cutoff_A", "cutoff_width_A", "lambda"}, "single_factors.radial")
     family = raw.get("family")
     if family == "pace_chebexp_cos":
@@ -112,6 +146,25 @@ def _radial_config(raw):
                 "public_radial_index_origin": 0,
                 "source_family_id": ORTHOGONAL_SHIFTED_JACOBI_SOURCE_FAMILY}
     raise ValueError(f"Unsupported radial family {family!r}.")
+
+
+def _catalogue_limits(catalogue, representation, name="catalogue"):
+    """Inherit rank/angular limits; explicit component selections may narrow them."""
+    raw_ranks = catalogue.get("ranks", representation.ranks)
+    if not isinstance(raw_ranks, (tuple, list)):
+        raise TypeError(f"{name}.ranks must be a sequence.")
+    ranks = tuple(_integer(rank, f"{name} rank") for rank in raw_ranks)
+    if not ranks or tuple(sorted(set(ranks))) != ranks or not set(ranks).issubset(representation.ranks):
+        raise ValueError(f"{name}.ranks must be ascending, unique, and selected by representation.ranks.")
+    inputs = representation.to_dict()["uncoupled_factor_inputs"]
+    angular = inputs["l_max_per_rank"]
+    lmax = _rank_map(catalogue.get("lmax_per_rank", {rank: angular[rank] for rank in ranks}),
+                     ranks, f"{name}.lmax_per_rank", 0)
+    legacy_capacity = "eta_count_per_rank" in inputs and "eta_max_per_rank" not in inputs
+    if not legacy_capacity and any(lmax[rank] > angular[rank] for rank in ranks):
+        raise ValueError(f"{name}.lmax_per_rank exceeds representation.uncoupled_factor_inputs.l_max_per_rank; "
+                         "set the angular limit in representation and omit the duplicate catalogue field.")
+    return ranks, lmax
 
 
 def _chemical_config(raw, species):
@@ -164,20 +217,15 @@ def _component(name, raw, representation, chemical_channels, species, radial):
             raise ValueError("Shifted-Jacobi density currently requires scalar output and no tag count setting.")
         kind = "tagged"
         product = {"kind": "tagged", "tag_counts_per_rank": {
-            rank: [0] for rank in raw["catalogue"]["ranks"]}}
+            rank: [0] for rank in raw["catalogue"].get("ranks", representation.ranks)}}
     if kind not in {"density", "tagged"}:
         raise ValueError(f"Unsupported tensor_product.kind {kind!r} in P1 config resolver.")
     catalogue = raw["catalogue"]
     _keys(catalogue, {"ranks", "nmax_per_rank", "lmax_per_rank",
                       "source_block_partitions_by_rank", "angular_patterns_by_rank",
                       "selection", "chemical_patterns_by_rank"}, f"{name}.catalogue")
-    if not isinstance(catalogue["ranks"], (tuple, list)):
-        raise TypeError(f"{name}.catalogue.ranks must be a sequence.")
-    ranks = tuple(_integer(rank, f"{name} rank") for rank in catalogue["ranks"])
-    if not ranks or tuple(sorted(set(ranks))) != ranks or not set(ranks).issubset(representation.ranks):
-        raise ValueError(f"{name}.catalogue.ranks must be ascending, unique, and selected by representation.")
+    ranks, lmax = _catalogue_limits(catalogue, representation, f"{name}.catalogue")
     nmax = _rank_map(catalogue["nmax_per_rank"], ranks, f"{name}.nmax_per_rank", 1)
-    lmax = _rank_map(catalogue["lmax_per_rank"], ranks, f"{name}.lmax_per_rank", 0)
     raw_partitions = _integer_key_map(catalogue["source_block_partitions_by_rank"],
                                      f"{name}.source_block_partitions_by_rank")
     if set(raw_partitions) != set(ranks):
@@ -356,7 +404,7 @@ def resolve_basis_config(config, representation, runtime, *,
     species = tuple(str(name) for name in factors["species"])
     if not species or any(not name for name in species) or len(set(species)) != len(species):
         raise ValueError("single_factors.species must be a nonempty unique ordered list.")
-    radial = _radial_config(factors["radial"])
+    radial = _radial_config(factors["radial"], species)
     has_components = "components" in config
     if has_components == ("tensor_product" in config or "catalogue" in config):
         raise ValueError("basis requires components or sibling tensor_product and catalogue.")
@@ -391,7 +439,7 @@ def resolve_basis_config(config, representation, runtime, *,
               f"basis.components.{name}.single_factors")
         if tuple(str(value) for value in local["species"]) != requested_species:
             raise ValueError("Component-local species must match the ordered basis species.")
-        local_radial = _radial_config(local["radial"])
+        local_radial = _radial_config(local["radial"], species)
         local_chemical, local_channels = _chemical_config(
             local.get("chemical", {"kind": "explicit"}), species)
         component = _component(name, raw, representation, local_channels,
@@ -436,13 +484,16 @@ def resolve_basis_config(config, representation, runtime, *,
     for rank in representation.ranks:
         required_eta = max((component["chemical_channel_count"] * component["nmax_per_rank"][rank]
                             for component in components if rank in component["ranks"]), default=0)
-        required_l = max((component["lmax_per_rank"][rank]
-                          for component in components if rank in component["ranks"]), default=0)
         hint_eta = capacity.get("eta_count_per_rank", {}).get(rank)
-        hint_l = capacity["l_max_per_rank"][rank]
         if hint_eta is not None and required_eta > hint_eta:
             warnings.append(f"rank {rank}: eta capacity expanded from {hint_eta} to {required_eta} physical channels per center")
             capacity["eta_count_per_rank"][rank] = required_eta
+        # Historical eta_count configurations stored capacity hints, including
+        # angular hints. Retain their resolved meaning and artifact identities.
+        # New eta_max configurations use the authoritative representation limit.
+        required_l = max((component["lmax_per_rank"][rank]
+                          for component in components if rank in component["ranks"]), default=0)
+        hint_l = capacity["l_max_per_rank"][rank]
         if required_l > hint_l:
             warnings.append(f"rank {rank}: l_max capacity expanded from {hint_l} to {required_l}")
             capacity["l_max_per_rank"][rank] = required_l
@@ -462,6 +513,9 @@ def resolve_basis_config(config, representation, runtime, *,
                 else "restricted_compiler_plan_pending"
             )
         elif component["radial_family"] != "shifted_jacobi":
+            # TODO(LINEAR-CHEB-C2): enable the existing Chebyshev C2 family after
+            # pooled compiler, source-plan, fit/reload and native export coverage.
+            # Preserve pair cutoffs and Jacobi compatibility in the shared resolver.
             component_status[component["name"]] = "unsupported_tagged_source_family"
         elif component["chemical_kind"] not in {"explicit", "one_hot"}:
             component_status[component["name"]] = "unsupported_tagged_chemistry"
@@ -480,7 +534,7 @@ def resolve_basis_config(config, representation, runtime, *,
         components[0]["kind"] == "tagged" and
         component_status[components[0]["name"]] == "tagged_raw_upper_bound_available" and
         device == "cpu" and cache.get("mode", "auto") in {"auto", "off"} and
-        ((evaluator in {"auto", "torch", "reference"} and neighbors == "auto") or
+        ((evaluator in {"auto", "torch", "reference"} and neighbors in {"auto", "ase"}) or
          (evaluator == "native_cpu" and neighbors in {"auto", "ase", "matscipy"}))
     )
     tagged_multipole_available = (
@@ -554,7 +608,7 @@ def resolve_basis_config(config, representation, runtime, *,
     selected_neighbors = (neighbors if ordinary_pace_available and evaluator == "native_cpu" else
                           "ase" if ordinary_pace_available or ordinary_covariant_available else
                           "ase" if tagged_multipole_available else
-                          neighbors if tagged_scalar_available and evaluator == "native_cpu" else
+                          neighbors if tagged_scalar_available and (evaluator == "native_cpu" or neighbors == "ase") else
                           "directed_edges_all_images_bruteforce"
                           if tagged_scalar_available else
                           "component_local" if len(components) > 1 and create_available else None)
@@ -618,7 +672,7 @@ def _resolve_ordered_phi_star_config(config, representation, runtime):
     species = tuple(str(value) for value in factors["species"])
     if len(species) != 1 or not species[0]:
         raise ValueError("The first ordered Phi star requires one physical species.")
-    radial = _radial_config(factors["radial"])
+    radial = _radial_config(factors["radial"], species)
     if radial["family"] != "pace_chebexp_cos":
         raise ValueError("The first ordered Phi star requires the PACE ChebExpCos source.")
     chemical, _channels = _chemical_config(factors.get("chemical", {"kind": "explicit"}), species)
@@ -854,8 +908,8 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
     components = resolution.to_dict()["components"]
     if (len(components) == 1 and components[0]["kind"] == "tagged"
             and config["runtime"].get("evaluator", "auto") != "native_cpu"
-            and config["runtime"].get("neighbors", "auto") != "auto"):
-        raise ValueError("Scalar tagged fitting with auto/torch/reference evaluation requires runtime.neighbors='auto' for its periodic-image enumeration; select runtime.evaluator='native_cpu' for ASE or matscipy neighbors.")
+            and config["runtime"].get("neighbors", "auto") not in {"auto", "ase"}):
+        raise ValueError("Scalar tagged Torch/reference fitting supports auto or ase neighbors; use native_cpu for matscipy.")
     fit = model["fit"]
     _keys(fit, {"solver", "alpha", "solver_options", "weights", "objective", "cross_validation",
                 "coefficient_penalty", "normalization_weights"}, "model.fit")

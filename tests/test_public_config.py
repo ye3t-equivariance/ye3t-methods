@@ -3131,7 +3131,7 @@ def test_configured_tagged_native_auto_matches_reference(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("runtime_change,available", (
     ({"device": "cuda:0"}, False),
-    ({"neighbors": "ase"}, False),
+    ({"neighbors": "ase"}, True),
     ({"cache": {"mode": "read_only"}}, False),
     ({"cache": {"mode": "refresh"}}, False),
     ({"cache": {"mode": "off"}}, True),
@@ -3160,7 +3160,7 @@ def test_tagged_config_runtime_capabilities(runtime_change, available, tmp_path,
     uncached = basis.create(atoms)
     assert uncached.shape == (2, 1)
     assert np.linalg.norm(uncached) > 1e-12
-    assert not directory.exists()
+    assert directory.exists() == (runtime["cache"]["mode"] == "auto")
     runtime['cache']['mode'] = 'auto'
     cached_basis = Basis.from_config(config, representation=rep, runtime=runtime)
     np.testing.assert_allclose(cached_basis.create(atoms), uncached, atol=1e-12, rtol=1e-12)

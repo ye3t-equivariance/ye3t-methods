@@ -1423,8 +1423,12 @@ class Basis:
     def _density_full_m_site_config(self, component):
         radial = component["single_factors"]["radial"]
         chemical = component["single_factors"]["chemical"]
+        pairs = radial.get("pair_parameters")
+        parameters = ([pairs[left + "-" + right] for left in self.elements for right in self.elements]
+                      if pairs else [radial])
         return {
-            "rc": [self.cutoff], "lmbda": [radial["lambda"]],
+            "rc": [row["cutoff_A"] for row in parameters],
+            "lmbda": [row["lambda"] for row in parameters],
             "nradmax": max(component["nmax_per_rank"].values()),
             "lmax": max(component["lmax_per_rank"].values()), "kmax": 0,
             "possible_types": list(range(len(self.elements))),
@@ -1435,7 +1439,7 @@ class Basis:
             "charge_mode": "none", "atomic_base_normalization": "none",
             "factor_normalization": "none", "spherical_backend": "complex",
             "spherical_normalization": "pace_y00_one", "source_backend": "torch",
-            "dtype": "float64", "pace_cutoff_width": [radial["cutoff_width_A"]],
+            "dtype": "float64", "pace_cutoff_width": [row["cutoff_width_A"] for row in parameters],
             "pace_spline_spacing": [0.001], "pace_inner_cutoff": [0.0],
             "pace_inner_cutoff_width": [0.0], "pace_crad_policy": "identity",
         }
@@ -1571,27 +1575,8 @@ class Basis:
                    if physical_eta_bound else {}),
                 "factorized_descriptor_runtime_policy": "disable",
                 "site_basis_config": {
-                    "rc": [self.cutoff],
-                    "lmbda": [radial["lambda"]],
-                    "nradmax": max(component["nmax_per_rank"].values()),
-                    "lmax": max(lmax),
-                    "kmax": 0,
-                    "possible_types": list(range(len(self.elements))),
-                    "radial_basis": "PACE_ChebExpCos",
-                    "chemical_basis": "fixed_embedding" if embedded else "delta",
-                    **({"chemical_embedding": chemical["matrix"]} if embedded else {}),
-                    "charge_mode": "none",
-                    "atomic_base_normalization": "none",
-                    "factor_normalization": "none",
-                    "spherical_backend": "complex",
-                    "spherical_normalization": "pace_y00_one",
+                    **self._density_full_m_site_config(component),
                     "source_backend": ("auto" if self._resolved["runtime"]["evaluator"] in {"auto", "native_cpu"} else "torch"),
-                    "dtype": "float64",
-                    "pace_cutoff_width": [radial["cutoff_width_A"]],
-                    "pace_spline_spacing": [0.001],
-                    "pace_inner_cutoff": [0.0],
-                    "pace_inner_cutoff_width": [0.0],
-                    "pace_crad_policy": "identity",
                 },
                 "representation": representation,
                 "backend": "pytorch",
@@ -1630,6 +1615,9 @@ class Basis:
             descriptor = YE3TDescriptors.ye3t_basis({
                 "basis": {"type": "tagged_cauchy_carriers", "species": self.elements,
                           "cutoff_A": self.cutoff,
+                          **({"pair_cutoffs_A": {key: row["cutoff_A"] for key, row in
+                              component["single_factors"]["radial"]["pair_parameters"].items()}}
+                             if "pair_parameters" in component["single_factors"]["radial"] else {}),
                           "catalogue": {
                               "ranks": ranks,
                               **({"tag_counts": component["tag_counts_per_rank"][str(ranks[0])]}
@@ -1706,6 +1694,8 @@ class Basis:
         # auto/native requests; explicit tensor/reference requests remain
         # available for independent comparisons.
         requested_evaluator = self._resolved["runtime"]["evaluator"]
+        pairs = component["single_factors"]["radial"].get("pair_parameters")
+        pair_cutoffs = {key: row["cutoff_A"] for key, row in pairs.items()} if pairs else None
         polynomial_backend = {"native_cpu": "native", "auto": "auto",
                               "torch": "reference", "reference": "reference"}[requested_evaluator]
         supplied_artifact = getattr(self, "_compiled_cauchy_artifact", None)
@@ -1731,6 +1721,7 @@ class Basis:
                 max_records_per_rank=record_counts[rank],
                 max_features_per_rank=raw_count,
                 backend=polynomial_backend, compiler_validation=compiler_validation,
+                pair_cutoffs_A=pair_cutoffs,
             )
             descriptor = materialized._descriptor
             labels = materialized.labels
@@ -1741,6 +1732,7 @@ class Basis:
                 "tagged_cauchy_image": {
                     "catalogue": catalogue,
                     "cutoff_A": self.cutoff,
+                    **({"pair_cutoffs_A": pair_cutoffs} if pair_cutoffs is not None else {}),
                     "compiled_cache_dir": (None if cache_mode == "off" else
                         default_linear_cache_directory() / "compiler" / "tagged_cauchy_image"),
                     "compiler_validation": compiler_validation,
@@ -1766,6 +1758,7 @@ class Basis:
                         descriptor.metadata["tagged_cauchy_image_evaluator"].backend)
         descriptor.metadata["tagged_cauchy_image_evaluator"].native_cache_mode = (
             None if cache_mode == "auto" else cache_mode)
+        descriptor.metadata["tagged_cauchy_image_evaluator"].neighbors = self._resolved["runtime"]["neighbors"]
         self._descriptor = descriptor
         self._labels = labels
 
@@ -2767,8 +2760,10 @@ def _density_full_m_property_plan(basis, fitted, convention):
             "site_basis": compiled["site_basis"],
             "species_order": list(basis.elements),
             "physical_eta_by_center": component["physical_eta_by_center"],
-            "pair_cutoffs_A": {left + "-" + right: basis.cutoff
-                               for left in basis.elements for right in basis.elements},
+            "pair_cutoffs_A": {left + "-" + right:
+                component["single_factors"]["radial"].get("pair_parameters", {}).get(
+                    left + "-" + right, component["single_factors"]["radial"])["cutoff_A"]
+                for left in basis.elements for right in basis.elements},
         },
         "target": {
             **convention,
@@ -2920,10 +2915,15 @@ def _prepared_training_structures(structures, energy_key, force_key, stress_key,
             if values.shape != (len(clean), 3) or not np.isfinite(values).all():
                 raise ValueError(f"Structure {index} has invalid force shape or values.")
             clean.arrays[force_key] = values.copy()
-        if stress is not None:
+        if stress_weight and stress is not None:
             values = np.asarray(stress, dtype=float)
+            if values.shape == (3, 3):
+                if not np.allclose(values, values.T, rtol=1e-10, atol=1e-12):
+                    raise ValueError(f"Structure {index} has a nonsymmetric stress tensor.")
+                from ase.stress import full_3x3_to_voigt_6_stress
+                values = full_3x3_to_voigt_6_stress(values)
             if values.shape != (6,) or not np.isfinite(values).all():
-                raise ValueError(f"Structure {index} has invalid ASE Voigt stress.")
+                raise ValueError(f"Structure {index} has invalid stress; use ASE Voigt (xx, yy, zz, yz, xz, xy) or a symmetric 3x3 tensor in eV/Angstrom^3.")
             clean.info[stress_key] = values.copy()
         prepared.append(clean)
     if not prepared:
