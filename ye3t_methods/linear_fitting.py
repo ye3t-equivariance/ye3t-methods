@@ -15,6 +15,12 @@ from .atomistic.cache.linear_regression import cached_linear_geometry_row
 
 def _scalar_geometry_row(basis, atoms, forces, stress):
     """Adapt existing analytic source rows to the same compiler column order."""
+    if hasattr(basis, "_center_selection"):
+        if basis._runtime_basis.source == "tagged_cauchy_image":
+            from .basis_selection import selected_geometry_row
+            return selected_geometry_row(basis, atoms, forces, stress)
+        from .basis_selection import selected_design_rows
+        return selected_design_rows(basis, _scalar_geometry_row(basis._runtime_basis, atoms, forces, stress))
     if basis.source == "tagged_cauchy_image":
         from .linear import _configured_tagged_row_cache
         from .atomistic.tagged_cauchy_image_fit import tagged_cauchy_image_geometry_row
@@ -128,7 +134,8 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
     if not frames or not labels:
         raise ValueError("Fitting requires nonempty structures and independent scalar features.")
     species = basis.elements
-    species_resolved = getattr(basis, "_compiler_scalar", False) or basis.source != "density"
+    species_resolved = not hasattr(basis, "_center_selection") and (
+        getattr(basis, "_compiler_scalar", False) or basis.source != "density")
     feature_count = len(labels) * (len(species) if species_resolved else 1)
     fit_offsets = request["fit_E0"]
     if fit_offsets and not request["energy_weight"]:
@@ -292,11 +299,26 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
         basis._resolved["source_runtime"] = dict(source_runtime)
     if getattr(basis, "_compiler_scalar", False):
         metadata["compiler_hash"] = basis._shell_compiler_hash
-        model._fitted = {"beta": beta[:feature_count], "fit_metadata": metadata}
+        weights = beta[:feature_count]
+        if hasattr(basis, "_center_selection"):
+            from .basis_selection import selected_runtime_weights
+            metadata["basis_selection"] = basis._center_selection
+            metadata["selected_coefficients"] = weights.tolist()
+            weights = selected_runtime_weights(basis, weights).reshape(-1)
+        model._fitted = {"beta": weights, "fit_metadata": metadata}
     elif basis.source == "tagged_cauchy_image":
         evaluator = basis._descriptor.metadata["tagged_cauchy_image_evaluator"]
-        values = beta[:feature_count].reshape(len(species), len(labels))
+        if hasattr(basis, "_center_selection"):
+            from .basis_selection import selected_runtime_weights
+            values = selected_runtime_weights(basis, beta[:feature_count])
+            metadata["basis_selection"] = basis._center_selection
+            metadata["selected_coefficients"] = beta[:feature_count].tolist()
+        else:
+            values = beta[:feature_count].reshape(len(species), len(labels))
         fitted = TaggedCauchyImageLinearModel(evaluator, {s: values[i] for i, s in enumerate(species)}, final_offsets)
+        if hasattr(basis, "_center_selection"):
+            from .basis_selection import selected_support_groups
+            fitted._set_support_groups(selected_support_groups(basis, beta[:feature_count]))
         fitted.fit_metadata = metadata
         fitted._ye3t_linear_fit_metadata = dict(metadata)
         model._fitted = fitted

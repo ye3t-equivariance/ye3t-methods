@@ -45,6 +45,7 @@ config = {
         },
         'tensor_product': {
             'kind': 'tagged',
+            'source_profile': 'inclusive_moments',
             'tag_counts_per_rank': {1: [1], 2: [2], 3: [2], 4: [2], 5: [2], 6: [2], 7: [2], 8: [2]},
         },
         'catalogue': {
@@ -97,7 +98,9 @@ structures = read(config["metadata"]["training_structures"], index=":")
 started = perf_counter()
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
-print("coefficient-free catalogue preview", basis.catalogue.counts()["by_component"])
+catalogue = basis.catalogue.counts()
+print("independent features per center", catalogue["exact_total_per_center"], flush=True)
+print("planning used source coefficients", catalogue["coefficient_materialization_performed"], flush=True)
 planned = perf_counter()
 model = LinearModel(basis).fit(structures, config=config)
 fitted = perf_counter()

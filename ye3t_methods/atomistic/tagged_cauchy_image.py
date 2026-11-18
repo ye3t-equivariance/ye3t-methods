@@ -24,6 +24,7 @@ from ye3t.couplings import (
     tagged_cauchy_real_schedule,
 )
 from ye3t.execution_plan import compile_tagged_moment_execution_portfolio
+from ye3t._immutable import _immutable_json
 
 from ye3t_methods.atomistic.lifted_cauchy_linear import LiftedCauchyPolynomialSource
 from ye3t.couplings.orthogonal_shifted_jacobi import (
@@ -41,6 +42,7 @@ TAGGED_CAUCHY_SOURCE_PLAN_SCHEMA_V1 = "ye3t_tagged_cauchy_direct_source_v1"
 TAGGED_CAUCHY_SOURCE_PLAN_SCHEMA_V2 = "ye3t_tagged_cauchy_direct_source_v2"
 TAGGED_CAUCHY_SOURCE_PLAN_SCHEMA = TAGGED_CAUCHY_SOURCE_PLAN_SCHEMA_V2
 TAGGED_CAUCHY_READOUT_SCHEMA = "ye3t_tagged_cauchy_readout_v1"
+TAGGED_CAUCHY_SUPPORTED_READOUT_SCHEMA = "ye3t_tagged_cauchy_readout_v2"
 
 TAGGED_CAUCHY_V3_CONVENTIONS = {
     "precision": "binary64",
@@ -208,10 +210,10 @@ def _validate_forward_adjoint(program):
         raise ValueError("Tagged-Cauchy binary64 forward/adjoint schedules disagree.")
 
 
-def realify_tagged_cauchy_image(compiled, compiler_validation="full"):
+def realify_tagged_cauchy_image(compiled, compiler_validation="full", *, _copy=True):
     """Return the exact real schedule materialized and owned by ``ye3t``."""
 
-    return tagged_cauchy_real_schedule(compiled, compiler_validation=compiler_validation)
+    return tagged_cauchy_real_schedule(compiled, compiler_validation=compiler_validation, _copy=_copy)
 
 
 def tagged_cauchy_source_plan(
@@ -229,7 +231,7 @@ def tagged_cauchy_source_plan(
     if not np.isfinite(cutoff) or cutoff <= 0.0:
         raise ValueError("Tagged-Cauchy cutoff must be positive and finite.")
     program = (
-        realify_tagged_cauchy_image(compiled, compiler_validation=compiler_validation)
+        realify_tagged_cauchy_image(compiled, compiler_validation=compiler_validation, _copy=False)
         if real_program is None
         else dict(real_program)
     )
@@ -324,14 +326,18 @@ def tagged_cauchy_source_plan(
     return {**body, "source_plan_hash": _payload_hash(body)}
 
 
-def _validate_real_program(program, compiled):
+def _validate_real_program(program, compiled, compiler_validation="full"):
+    if (compiler_validation == "integrity"
+            and program is getattr(compiled, "_runtime_real_schedule", None)):
+        return program
     program = dict(program)
     supplied = str(program.pop("program_hash", ""))
     if not supplied or supplied != _payload_hash(program):
         raise ValueError("Tagged-Cauchy real schedule hash mismatch.")
     committed = str(compiled.payload.get("real_schedule_core_hash", ""))
     compiler_core = compiled.payload.get("real_schedule_core")
-    if supplied != committed or _jsonable(program) != _jsonable(compiler_core):
+    if supplied != committed or (not getattr(compiled, "_identity_verified", False)
+                                and supplied != _payload_hash(compiler_core)):
         raise ValueError(
             "Tagged-Cauchy real schedule differs from its compiler commitment."
         )
@@ -380,8 +386,9 @@ def _validate_real_program(program, compiled):
         )
     ):
         raise ValueError("Tagged-Cauchy real schedule is uncertified.")
-    _validate_forward_adjoint(program)
-    return {**program, "program_hash": supplied}
+    if compiler_validation != "integrity":
+        _validate_forward_adjoint(program)
+    return _immutable_json({**program, "program_hash": supplied})
 
 
 def _validate_source_plan(source_plan, compiled, program):
@@ -544,20 +551,34 @@ def _validate_source_plan(source_plan, compiled, program):
 class TaggedCauchyImageEvaluator:
     """Binary64 evaluator of a compiler-owned tagged physical image."""
 
+    @property
+    def compiled(self):
+        return self._compiled
+
+    @property
+    def program(self):
+        return self._program
+
+    @property
+    def source_plan(self):
+        return self._source_plan
+
     def __init__(self, compiled, source_plan, real_program, backend="reference", compiler_validation="full", *, _consume_compiled=False):
         self.compiler_validation = compiler_validation
-        self.compiled = _load_compiled(
+        self._compiled = _load_compiled(
             compiled, compiler_validation=compiler_validation, _consume=_consume_compiled)
-        self.program = _validate_real_program(real_program, self.compiled)
-        self.source_plan = _validate_source_plan(
+        self._program = _validate_real_program(
+            real_program, self.compiled, compiler_validation=compiler_validation)
+        source_plan = _validate_source_plan(
             source_plan, self.compiled, self.program
         )
-        if "occurrence_support" not in self.source_plan:
+        if "occurrence_support" not in source_plan:
             # Upgrade old artifacts without changing their coefficients/labels.
-            body = {key: value for key, value in self.source_plan.items() if key != "source_plan_hash"}
+            body = {key: value for key, value in source_plan.items() if key != "source_plan_hash"}
             body["occurrence_support"] = self.compiled.occurrence_support()
             body["certificate"] = {**body["certificate"], "distinct_occurrence_support": True}
-            self.source_plan = {**body, "source_plan_hash": _payload_hash(body)}
+            source_plan = {**body, "source_plan_hash": _payload_hash(body)}
+        self._source_plan = _immutable_json(source_plan)
         self.channels = tuple(self.source_plan["channels"])
         self.species_order = tuple(self.source_plan["species_order"])
         self.type_map = {name: index for index, name in enumerate(self.species_order)}
@@ -591,9 +612,10 @@ class TaggedCauchyImageEvaluator:
         self.execution_report = {"source_backend": "torch_analytic_jacobi_solid_harmonics",
             "polynomial_backend": self.backend, "derivatives": "compiler_explicit_product_rule",
             "compiler_validation": compiler_validation}
-        if self.backend == "native":
-            self._forward_table = self._polynomial_table(self.program["terms"], False)
-            self._derivative_table = self._polynomial_table(self.program["adjoint_terms"], True)
+        # The CPU atomistic evaluator consumes the compiled schedule directly.
+        # Pack Torch polynomial tables only when that evaluator is actually used.
+        self._forward_table = None
+        self._derivative_table = None
 
     def _polynomial_table(self, terms, derivative):
         """Pack the compiler's literal monomials for the existing BSD kernel."""
@@ -746,7 +768,7 @@ class TaggedCauchyImageEvaluator:
             derivatives[:, begin:end, :] = derivative * mask.reshape(-1, 1, 1)
         return values, derivatives
 
-    def _feature_support(self, centers, displacements, neighbor_types, atom_count, atom_types):
+    def _occurrence_counts(self, centers, displacements, neighbor_types, atom_count, atom_types):
         """Empty distinct-assignment sums are exact zero, including derivatives.
 
         Each edge is a distinct physical occurrence, including its periodic
@@ -766,7 +788,10 @@ class TaggedCauchyImageEvaluator:
         inside = torch.linalg.norm(displacements, dim=1) < cutoff
         counts = torch.zeros((atom_count * len(self.species_order),), dtype=torch.long, device=centers.device)
         counts.index_add_(0, centers * len(self.species_order) + neighbor_types, inside.to(torch.long))
-        counts = counts.reshape(atom_count, len(self.species_order))
+        return counts.reshape(atom_count, len(self.species_order))
+
+    def _feature_support(self, centers, displacements, neighbor_types, atom_count, atom_types):
+        counts = self._occurrence_counts(centers, displacements, neighbor_types, atom_count, atom_types)
         if centers.device not in self._support_tensor_cache:
             requirements = torch.tensor(self._support_requirements, dtype=torch.long, device=centers.device)
             single = all(len(groups) == 1 for groups in self._support_groups)
@@ -802,12 +827,16 @@ class TaggedCauchyImageEvaluator:
 
         if self.backend == "native":
             from ye3t.runtime.execution_plan import symmetric_power_monomial_contraction
+            if self._forward_table is None:
+                self._forward_table = self._polynomial_table(self.program["terms"], False)
             forward = self._forward_table
-            reverse = self._derivative_table
             features = symmetric_power_monomial_contraction(moments, *forward[:4], backend="native")
             features = features.masked_fill(~support, 0.0)
             if not derivatives:
                 return features, None
+            if self._derivative_table is None:
+                self._derivative_table = self._polynomial_table(self.program["adjoint_terms"], True)
+            reverse = self._derivative_table
             derivatives = symmetric_power_monomial_contraction(moments, *reverse[:4], backend="native")
             edge_feature_derivative = source_values.new_zeros((len(centers), self.feature_count, 3))
             for feature in range(self.feature_count):
@@ -904,6 +933,13 @@ class TaggedCauchyImageEvaluator:
         return values, jacobian
 
 
+def _validate_occurrence_alternatives(alternatives, species_count):
+    if (not isinstance(alternatives, (list, tuple)) or not alternatives or
+            any(not isinstance(row, (list, tuple)) or len(row) != species_count or
+                any(type(value) is not int or value < 0 for value in row) for row in alternatives)):
+        raise ValueError("Occurrence alternatives must be nonnegative integer counts in species order.")
+
+
 class TaggedCauchyImageLinearModel:
     """One compiler image, per-central-species readout, and atomic offsets."""
 
@@ -937,6 +973,47 @@ class TaggedCauchyImageLinearModel:
         self.beta_by_species = beta_by_species
         self.offsets = offsets
         self.reference_terms = {}
+        self.support_groups = ()
+
+    def _set_support_groups(self, groups):
+        """Fold only within identical compiler occurrence requirements.
+
+        Groups partition selected coordinates; their images may overlap in the
+        shared catalogue. Sum active groups from zero to preserve absent terms.
+        """
+        groups = _jsonable(groups)
+        if not isinstance(groups, list):
+            raise ValueError("Readout support groups must be a list.")
+        beta = torch.zeros((len(self.species_order), self.evaluator.feature_count), dtype=torch.float64)
+        for group in groups:
+            if set(group) != {"center_index", "alternatives", "terms"}:
+                raise ValueError("Invalid supported readout group fields.")
+            center = group["center_index"]
+            if type(center) is not int or not 0 <= center < len(self.species_order):
+                raise ValueError("Invalid supported readout center index.")
+            _validate_occurrence_alternatives(group["alternatives"], len(self.species_order))
+            seen = set()
+            for index, coefficient in group["terms"]:
+                if (type(index) is not int or not 0 <= index < self.evaluator.feature_count or
+                        index in seen or not np.isfinite(coefficient)):
+                    raise ValueError("Invalid supported readout coefficient.")
+                seen.add(index)
+                beta[center, index] += coefficient
+        self.support_groups = _immutable_json(groups)
+        self.beta_by_species = {name: beta[i] for i, name in enumerate(self.species_order)}
+
+    def _supported_beta(self, atom_types, edges, displacement, beta):
+        if not self.support_groups:
+            return beta.index_select(0, atom_types)
+        counts = self.evaluator._occurrence_counts(edges[0], displacement, atom_types[edges[1]],
+                                                   len(atom_types), atom_types)
+        result = beta.new_zeros((len(atom_types), self.evaluator.feature_count))
+        for group in self.support_groups:
+            alternatives = counts.new_tensor(group["alternatives"])
+            mask = (atom_types == group["center_index"]) & (counts[:, None, :] >= alternatives).all(dim=-1).any(dim=-1)
+            for index, coefficient in group["terms"]:
+                result[:, index] += mask.to(beta.dtype) * coefficient
+        return result
 
     def _reference_values(self, atoms):
         """Restore the immutable reference terms bound into the model readout."""
@@ -970,11 +1047,12 @@ class TaggedCauchyImageLinearModel:
         offset = positions.new_tensor(
             tuple(self.offsets[name] for name in self.species_order)
         )
+        atom_beta = self._supported_beta(atom_types, edge_index, displacement, beta)
         atomic_energy = offset.index_select(0, atom_types) + torch.sum(
-            features * beta.index_select(0, atom_types), dim=1
+            features * atom_beta, dim=1
         )
         centers = edge_index[0]
-        center_beta = beta.index_select(0, atom_types.index_select(0, centers))
+        center_beta = atom_beta.index_select(0, centers)
         edge_gradient = torch.einsum(
             "ef,efd->ed", center_beta, edge_feature_derivative
         )
@@ -1040,6 +1118,8 @@ class TaggedCauchyImageLinearModel:
         )
         evaluator.neighbors = neighbors
         model = TaggedCauchyImageLinearModel(evaluator, self.beta_by_species, self.offsets)
+        if self.support_groups:
+            model._set_support_groups(self.support_groups)
         model.reference_terms = dict(self.reference_terms)
         return YE3TTaggedCauchyCalculator(model)
 
@@ -1118,7 +1198,7 @@ def export_tagged_cauchy_image_model(path, model, fit_metadata=None):
     source_binding = _binding(evaluator.source_plan)
     schedule_binding = _binding(evaluator.program)
     readout = {
-        "schema": TAGGED_CAUCHY_READOUT_SCHEMA,
+        "schema": TAGGED_CAUCHY_SUPPORTED_READOUT_SCHEMA if model.support_groups else TAGGED_CAUCHY_READOUT_SCHEMA,
         "species_order": list(model.species_order),
         "feature_count": int(evaluator.feature_count),
         "beta": {
@@ -1127,6 +1207,8 @@ def export_tagged_cauchy_image_model(path, model, fit_metadata=None):
         },
         "offsets": dict(model.offsets),
     }
+    if model.support_groups:
+        readout["support_groups"] = _jsonable(model.support_groups)
     general = evaluator.compiled.payload.get("coordinate_policy") == "exact_physical_pivots_v1"
     if general or model.reference_terms:
         readout["reference_terms"] = _jsonable(model.reference_terms)
@@ -1200,7 +1282,7 @@ def _load_tagged_cauchy_image_payload(payload, compiler_validation="full", *, _c
                                          _consume_compiled=_consume)
     if str(evaluator.compiled.self_hash) != str(payload["compiler_artifact_hash"]):
         raise ValueError("Tagged-Cauchy V3 compiler binding changed.")
-    if readout.get("schema") != TAGGED_CAUCHY_READOUT_SCHEMA:
+    if readout.get("schema") not in {TAGGED_CAUCHY_READOUT_SCHEMA, TAGGED_CAUCHY_SUPPORTED_READOUT_SCHEMA}:
         raise ValueError("Unsupported tagged-Cauchy readout schema.")
     if tuple(readout["species_order"]) != evaluator.species_order:
         raise ValueError("Tagged-Cauchy readout/source species ordering changed.")
@@ -1209,6 +1291,13 @@ def _load_tagged_cauchy_image_payload(payload, compiler_validation="full", *, _c
     model = TaggedCauchyImageLinearModel(
         evaluator, readout["beta"], readout["offsets"]
     )
+    if readout["schema"] == TAGGED_CAUCHY_SUPPORTED_READOUT_SCHEMA:
+        model._set_support_groups(readout["support_groups"])
+        if any(not torch.equal(model.beta_by_species[name], torch.tensor(readout["beta"][name], dtype=torch.float64))
+               for name in model.species_order):
+            raise ValueError("Supported readout groups disagree with folded coefficients.")
+    elif "support_groups" in readout:
+        raise ValueError("Supported readout requires the v2 schema.")
     model.reference_terms = dict(readout.get("reference_terms", {}))
     if model.reference_terms:
         references = model.reference_terms.get("atomic_energies", {})

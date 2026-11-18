@@ -14,14 +14,6 @@ import numpy as np
 import torch
 from ye3t_methods.atomistic._record import recordclass
 try:
-    from sklearn.linear_model import ARDRegression, Lasso, LinearRegression, Ridge, RidgeCV
-except Exception:  # pragma: no cover - optional dependency
-    ARDRegression = None  # type: ignore
-    Lasso = None  # type: ignore
-    LinearRegression = None  # type: ignore
-    Ridge = None  # type: ignore
-    RidgeCV = None  # type: ignore
-try:
     from ase import Atoms
     from ase.io import read
     from ase.calculators.calculator import Calculator, all_changes
@@ -1204,11 +1196,14 @@ def linear_ace_fit_preflight(
 
 
 def _require_sklearn():
-    if LinearRegression is None:
+    try:
+        from sklearn import linear_model
+    except ImportError as exc:  # pragma: no cover - optional dependency
         raise ImportError(
             "scikit-learn is required for sklearn-based linear ACE fit methods. "
             "Install scikit-learn or use fit_method='adam'."
-        )
+        ) from exc
+    return linear_model
 
 
 def _make_sklearn_estimator(
@@ -1216,23 +1211,23 @@ def _make_sklearn_estimator(
     *,
     sklearn_params = None,
 ):
-    _require_sklearn()
+    linear_model = _require_sklearn()
     params = dict(sklearn_params or {})
     method = str(fit_method).lower()
     if method in {"linear", "linear_regression", "ols"}:
-        return LinearRegression(fit_intercept=False, **params)
+        return linear_model.LinearRegression(fit_intercept=False, **params)
     if method == "ridge":
         params.setdefault("alpha", 1.0)
-        return Ridge(fit_intercept=False, **params)
+        return linear_model.Ridge(fit_intercept=False, **params)
     if method == "lasso":
         params.setdefault("alpha", 1e-6)
         params.setdefault("max_iter", 100000)
-        return Lasso(fit_intercept=False, **params)
+        return linear_model.Lasso(fit_intercept=False, **params)
     if method == "ridgecv":
         params.setdefault("alphas", np.logspace(-8, 3, 16))
-        return RidgeCV(fit_intercept=False, **params)
+        return linear_model.RidgeCV(fit_intercept=False, **params)
     if method in {"ard", "ardregression"}:
-        return ARDRegression(fit_intercept=False, **params)
+        return linear_model.ARDRegression(fit_intercept=False, **params)
     raise ValueError(
         "Unsupported fit_method={!r}. Choose from 'adam', 'linear_regression', "
         "'ridge', 'lasso', 'ridgecv', or 'ardregression'.".format(fit_method)
@@ -2145,8 +2140,7 @@ def _solve_normal_equation_system(system_matrix, rhs, *, solver="auto", solver_o
         factor = torch.linalg.cholesky(matrix)
         return torch.cholesky_solve(rhs.unsqueeze(1), factor).squeeze(1), "torch.cholesky_solve"
     if solver_name in {"sklearn", "sklearn_ridge"}:
-        if Ridge is None:
-            raise ImportError("scikit-learn is required for normal_equation_solver='sklearn_ridge'.")
+        linear_model = _require_sklearn()
         matrix_np = system_matrix.detach().cpu().numpy()
         rhs_np = rhs.detach().cpu().numpy()
         eigvals, eigvecs = np.linalg.eigh(0.5 * (matrix_np + matrix_np.T))
@@ -2156,7 +2150,7 @@ def _solve_normal_equation_system(system_matrix, rhs, *, solver="auto", solver_o
             raise np.linalg.LinAlgError("Normal-equation matrix has no positive eigenvalues for sklearn reconstruction.")
         design = np.diag(np.sqrt(eigvals[mask])) @ eigvecs[:, mask].T
         target = (eigvecs[:, mask].T @ rhs_np) / np.sqrt(eigvals[mask])
-        model = Ridge(
+        model = linear_model.Ridge(
             alpha=float(solver_options.get("alpha", 0.0)),
             fit_intercept=False,
             solver=str(solver_options.get("ridge_solver", "auto")),

@@ -6534,17 +6534,37 @@ class YE3TDescriptors:
                 if compiler_validation not in {"full", "certificate", "integrity"}:
                     raise ValueError("compiler_validation must be full or certificate or integrity.")
                 cache_dir = tagged_cauchy_payload.get("compiled_cache_dir")
-                cache_path = None if cache_dir is None else Path(cache_dir)/(
-                    request["request_hash"]+".json")
+                preflight = None
+                cache_path = (None if cache_dir is None else
+                              Path(cache_dir)/(request["request_hash"]+".json"))
+                if supplied_artifact is None and (cache_path is None or not cache_path.exists()):
+                    preflight = count_coupling(request)
+                    if cache_path is not None:
+                        legacy_path = Path(cache_dir)/(preflight.convention_hash+".json")
+                        if legacy_path.exists():
+                            from ye3t.couplings import CompiledTaggedCauchyImage
+                            legacy = CompiledTaggedCauchyImage.from_dict(
+                                json.loads(legacy_path.read_text()),
+                                compiler_validation=compiler_validation, _consume=True)
+                            if legacy.plan.report.convention_hash != preflight.convention_hash:
+                                raise ValueError("General tagged compiler cache inventory mismatch.")
+                            supplied_artifact = legacy
+                            # Adopt the accepted entry under its request key,
+                            # retaining one coefficient payload on disk.
+                            try:
+                                legacy_path.replace(cache_path)
+                            except FileNotFoundError:
+                                if not cache_path.exists():
+                                    raise
                 if supplied_artifact is not None:
                     from ye3t.couplings import CompiledTaggedCauchyImage
 
-                    artifact_payload = (supplied_artifact.to_dict()
-                                        if isinstance(supplied_artifact, CompiledTaggedCauchyImage)
-                                        else supplied_artifact)
-                    compiled = CompiledTaggedCauchyImage.from_dict(
-                        artifact_payload, compiler_validation=compiler_validation)
-                    if compiled.plan.report.request["request_hash"] != request["request_hash"]:
+                    compiled = (supplied_artifact.validate(compiler_validation=compiler_validation)
+                                if isinstance(supplied_artifact, CompiledTaggedCauchyImage)
+                                else CompiledTaggedCauchyImage.from_dict(
+                                    supplied_artifact, compiler_validation=compiler_validation))
+                    expected_request = request if preflight is None else preflight.request
+                    if compiled.plan.report.request["request_hash"] != expected_request["request_hash"]:
                         raise ValueError("Supplied Cauchy artifact request differs from the basis catalogue.")
                     preflight = compiled.plan.report
                 elif cache_path is not None and cache_path.exists():
@@ -6552,11 +6572,16 @@ class YE3TDescriptors:
                     # This fresh file-decoded tree has no external owner.
                     compiled = CompiledTaggedCauchyImage.from_dict(json.loads(cache_path.read_text()),
                         compiler_validation=compiler_validation, _consume=True)
-                    if compiled.plan.report.request["request_hash"] != request["request_hash"]:
-                        raise ValueError("General tagged compiler cache request mismatch.")
                     preflight = compiled.plan.report
+                    expected_request = request
+                    if request["catalogue"].get("max_features_per_rank") == "all":
+                        expected_request = tagged_cauchy_image_request(
+                            catalogue={**request["catalogue"], "max_features_per_rank":
+                                preflight.request["catalogue"]["max_features_per_rank"]},
+                            species=canonical_elements)
+                    if preflight.request["request_hash"] != expected_request["request_hash"]:
+                        raise ValueError("General tagged compiler cache request mismatch.")
                 else:
-                    preflight = count_coupling(request)
                     compiled = compile_coupling(plan_coupling(preflight))
                     # Construction supplies the physical image. Apply the
                     # selected loading checks before writing its cache entry.
@@ -6576,7 +6601,7 @@ class YE3TDescriptors:
                                 temporary_path.unlink(missing_ok=True)
                                 raise
                         temporary_path.replace(cache_path)
-                program = realify_tagged_cauchy_image(compiled, compiler_validation=compiler_validation)
+                program = realify_tagged_cauchy_image(compiled, compiler_validation=compiler_validation, _copy=False)
                 source = tagged_cauchy_source_plan(compiled, cutoff, program,
                     pair_cutoffs=tagged_cauchy_payload.get("pair_cutoffs_A"),
                     compiler_validation=compiler_validation)
@@ -6750,7 +6775,7 @@ class YE3TDescriptors:
                                 temporary_path.unlink(missing_ok=True)
                                 raise
                         temporary_path.replace(cache_path)
-                real_program = realify_tagged_cauchy_image(compiled)
+                real_program = realify_tagged_cauchy_image(compiled, _copy=False)
                 source_plan = tagged_cauchy_source_plan(
                     compiled, cutoff, real_program
                 )

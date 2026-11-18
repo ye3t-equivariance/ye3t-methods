@@ -198,8 +198,11 @@ writer currently requires ``Basis.from_config`` components. A single named
 ``tensor_product`` and ``catalogue``, and put a complete ``single_factors``
 mapping on a component when its radial source differs from the top-level
 default. The component species order must match the top-level order. The
-resolver validates each source and retains a coefficient-free catalogue
-preview until descriptors are first requested.
+resolver validates each source. Structural catalogue summaries remain
+coefficient-free. Exact pooled tagged counts may perform and cache an exact
+source-image calculation before descriptors are requested; their report
+identifies that work. Final evaluator materialization uses the planned
+independent inventory.
 
 For a ``Basis.from_config`` basis, ``LinearModel(basis).fit(structures,
 config=config)`` accepts the complete seven-section configuration. The fit

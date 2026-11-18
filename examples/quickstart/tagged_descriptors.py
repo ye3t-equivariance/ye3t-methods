@@ -39,6 +39,7 @@ config = {
         },
         'tensor_product': {
             'kind': 'tagged',
+            'source_profile': 'inclusive_moments',  # Or 'distinct_occurrences'.
             'tag_counts_per_rank': {1: [1], 2: [2], 3: [2], 4: [2], 5: [2], 6: [2], 7: [2], 8: [2]},
         },
         'catalogue': {

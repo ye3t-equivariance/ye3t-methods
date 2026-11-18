@@ -27,6 +27,30 @@ The exact selected full-``M`` physical-image basis and a per-atom linear fit
 are available for the CPU reference route with ``L>0`` below. Symmetry tests
 currently cover ``L=1,2,3``.
 
+For depth-one scalar stars, ``basis.tensor_product.source_profile`` selects
+the physical source. ``"inclusive_moments"`` is the default: several factors
+may share one tag and background density products allow repeated occurrences.
+``"distinct_occurrences"`` assigns one factor to each tag and requires all
+remaining factors to use distinct occurrences, also distinct from the tags.
+The compatibility names ``"B"`` and ``"A"`` select these same sources.
+The distinct-occurrence option currently supports pooled scalar shifted-Jacobi
+sources. Choosing it changes the physical functions; saved models retain
+their original source and fitted coordinates.
+
+``basis.catalogue.counts()`` returns the exact independent scalar inventory
+before the descriptor evaluator is built. Established analytical rules are
+used first. Other finite selected unions use an exact source-image Hermitian
+LDL calculation in independent species/radial/angular moment coordinates.
+It includes overlaps between ranks and retains original selected functions,
+with exact relations for the dependent candidates examined. A configured
+feature cap defines a selected independent prefix; its count is not a claim
+about the uncapped catalogue. This initial planning work can require source
+coefficients, reported by ``coefficient_materialization_performed``. The
+inventory and relations are cached, and evaluation performs no rank discovery.
+``basis.catalogue.repeated_content_summary()`` remains a cheaper structural
+preview. Resource limits produce an explicit error when exact planning cannot
+complete within the configured bounds.
+
 For a new scalar fit, construct ``ye3t.YE3TRepresentation`` and pass it to
 ``Basis.from_config`` before fitting ``LinearModel``. The seven-section
 ``examples/quickstart/tagged_fit.py`` demonstrates this path. Its

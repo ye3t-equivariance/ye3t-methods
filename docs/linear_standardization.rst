@@ -24,7 +24,7 @@ demonstrates execution; it does not establish accuracy on another system.
    representation = YE3TRepresentation.from_config(config["representation"])
    basis = Basis.from_config(config["basis"], representation=representation,
                              runtime=config["runtime"])
-   print(basis.catalogue.counts())  # Inspect before coefficient materialization.
+   print(basis.catalogue.counts())  # Reports any source-coefficient preparation.
    model = LinearModel(basis).fit(structures, config=config)
    output = Path(config["metadata"]["output_path"])
    output.parent.mkdir(parents=True, exist_ok=True)
@@ -32,6 +32,122 @@ demonstrates execution; it does not establish accuracy on another system.
    restored = LinearModel.read(saved)
    atoms = read(config["metadata"]["evaluation_structure"])
    atoms.calc = restored.ase_calculator(evaluator=config["runtime"]["evaluator"])
+
+Editable presets
+----------------
+
+``ye3t_methods.config.preset_config`` returns an ordinary, detached dictionary
+with all seven sections. Its choices are ``density``, ``tagged`` and
+``shell_density``. The initial ranks are one through four, with visible
+nonuniform radial/angular limits, selected repeated-content partitions and
+explicit pair-cutoff entries. The presets do not impose a feature-count cap.
+They are starting choices for a model, not fitted hyperparameters.
+
+.. code-block:: python
+
+   from pprint import pprint
+   from ye3t_methods.config import preset_config
+
+   config = preset_config("tagged", species=["Cu", "Ni"], cutoff_A=5.0)
+   pprint(config)  # Inspect every section before editing or saving it.
+   config["basis"]["single_factors"]["radial"]["bonds"]["Cu-Ni"]["cutoff_A"] = 4.6
+   config["basis"]["catalogue"]["nmax_per_rank"][2] = 3
+   config["representation"]["uncoupled_factor_inputs"]["eta_max_per_rank"][4] = 1
+   config["basis"]["tensor_product"]["source_profile"] = "distinct_occurrences"
+
+Construct ``YE3TRepresentation`` and ``Basis`` from the edited dictionary using
+the workflow above. Editing a preset does not affect a later factory call.
+JSON serialization preserves its meaning; integer rank keys become strings
+and resolve to the same request. All presets include energy/force targets and
+training-normalized ridge settings. Change those fields and the species energy
+offsets for the intended data. A scratch configuration uses the same seven
+sections shown in the quickstart files and reaches the same resolver.
+
+``density`` and ``tagged`` start with shifted-Jacobi radial functions;
+``shell_density`` starts with two smooth shell windows over the C2 radial
+family. The shell windows are dimensionless fractions of each pair cutoff.
+Changing the basis kind alone is insufficient to change its radial family or
+occupation settings; select that family's preset or edit the visible fields
+together. The ACE compatibility package exposes the matching factory from
+``ye3t_ace.config``.
+
+Aligned explicit contents and root chemistry
+------------------------------------------
+
+``basis.catalogue.explicit_labels`` adds selected complete-factor contents to
+the generated catalogue. Each record supplies a central species and aligned
+neighbor chemical, radial and angular lists. ``center`` is separate from the
+N factors. Chemical names or zero-based indices in the user's configured
+species order are accepted. Reordering whole factors leaves the content
+unchanged; independently reordering one list changes its channel assignments.
+
+.. code-block:: python
+
+   config = preset_config("tagged", species=["Cu", "Ni"], cutoff_A=5.0)
+   config["basis"]["catalogue"]["generated_ranks"] = [1, 2, 3]
+   config["basis"]["catalogue"]["explicit_labels"] = [
+       {"center": "Cu", "chemical": ["Ni", "Ni", "Cu", "Cu"],
+        "radial": [0, 0, 1, 1], "angular": [1, 1, 1, 1],
+        "tag_counts": [2]},
+   ]
+   representation = YE3TRepresentation.from_config(config["representation"])
+   basis = Basis.from_config(config["basis"], representation=representation,
+                             runtime=config["runtime"])
+   print(basis.catalogue.counts())
+   print(basis.catalogue.intermediates(center="Cu"))
+   values = basis.create(atoms)
+
+The generated ranks cover all configured centers. This added content applies
+only to Cu centers. ``generated_ranks=[]`` requests an explicit-only catalogue;
+omitting it generates all configured ranks. A rank used only by explicit
+contents still needs representation limits and rank-map entries, but its full
+chemical/radial grid is not enumerated. Explicit radial indices select actual
+functions independently of the generated radial cap. Angular and canonical eta
+limits still apply. Duplicate contents and overlapping intermediate selections
+are resolved by the compiler. A content can yield several independent features.
+
+Optional per-record ``intermediates`` uses the same ``young_kappa`` and
+``block_rotation`` grammar as ``representation.intermediates``. The effective
+selection satisfies both the global and local restrictions. The compiler-backed
+inspection method reports admissible labels and the independent physical-image
+inventory. Exact pooled counts report any source-coefficient preparation.
+The number of admissible coupling labels can exceed the independent physical
+feature count after pooling. Use ``counts()`` for the latter.
+
+Set ``variations=True`` on a record only to enumerate different alignments of
+its chemical/radial/angular multisets. For example, Cu/Ni with radial indices
+0/1 yields Cu-R0/Ni-R1 and Cu-R1/Ni-R0. The default keeps the supplied alignment.
+The input helper rejects oversized variation expansions before enumeration.
+
+Scalar shifted-Jacobi density/tagged and formal shell-density configurations
+support these root-selected inputs. Shell contents use zero explicit atom tags;
+shell occupations remain in ``shell_occupancies_by_rank``. Other existing source
+families continue to use their generated or advanced fixed-content interfaces.
+Unsupported friendly input combinations raise an explicit error.
+Root-selected inputs currently use one scalar basis component. Combining several
+basis families in one fitted readout still uses their existing generated inputs.
+
+With explicit labels, ``Basis.create`` exposes the independent root-bound
+columns: a column is exactly zero at every other central species. Count reports
+give ``by_center`` and ``all_centers``; they do not assume equal counts at every
+center. Standardized ``physical_mse`` fitting, including an optional external
+linear regressor, uses these selected columns and their regularization metric.
+Saved models retain their selection and transform fitted weights once into the
+shared runtime coordinates. Root-selected density/tagged columns retain their
+compiler occurrence requirements through coordinate conversion, derivatives and
+fitting. An absent tagged assignment returns exact zero even when the selected
+column is a linear combination of shared coordinates. Native CPU exports group
+the readout by these requirements in the versioned v2 readout extension; use a
+reader supporting that extension. Unselected exports retain their existing
+format. KOKKOS currently rejects the extension pending GPU integration.
+Existing models whose selected coordinates have no stored occurrence information
+can recover it for direct compiler-coordinate selections; unsupported historical
+linear combinations reject explicitly.
+The complete runnable example is ``examples/quickstart/explicit_catalogue_descriptors.py``.
+
+Rank maps may also be supplied as aligned lists, in ``representation.ranks``
+order. For example ``nmax_per_rank=[3, 2, 1, 2]`` for ranks ``[1, 2, 3, 4]``
+resolves identically to its explicit rank map; lengths must match exactly.
 
 Stored targets and units
 ------------------------
@@ -77,9 +193,14 @@ old inputs and artifacts, including the reported expansion of legacy angular
 hints. It is not an alias for eta_max. Updated quickstarts use eta_max and the
 single authoritative angular setting.
 
-Catalogue inspection obtains compiler-owned admissibility/count information
-without opening the coefficient cache. Reports distinguish formal counts from
-physical-image counts where evaluation relations still need resolution.
+Input resolution and ``basis.catalogue.repeated_content_summary()`` inspect
+source settings without coupled-coefficient construction. Exact catalogue
+counts distinguish direct multiplicity formulas from source-image preparation.
+For pooled tagged selections without a direct rule, a cold exact count can
+prepare source coefficients; its report exposes
+``coefficient_materialization_performed`` and the independent inventory.
+Warm requests reuse the saved inventory. General coefficient-free screening
+for arbitrary pooled selections is not provided by this input convenience.
 Materialized ``basis.labels`` identifies the actual fitted coordinates.
 Selected intermediate labels refer to actual canonical subgroup spaces.
 
@@ -166,13 +287,29 @@ different identities. Warm immutable coefficient reuse avoids mathematical
 revalidation. Stored arrays retain integrity checks and coordinate versions.
 Do not copy a geometry cache between incompatible source definitions.
 
-General tagged production loading uses stored-integrity/schema checks and
-does not replay exact coefficient diagnostics. Explicit ``full`` and
-``certificate`` modes remain available for development qualification. Native
-prepared-model cache version two stores compressed opaque model data, avoiding
-repeated JSON-string escaping of the complete export. Immutable native handles
-are retained across changed structures. A new source definition still pays
-its first coefficient-construction cost.
+General tagged production loading checks saved compiler integrity and format
+once, then shares an owned read-only record through its internal consumers.
+Exact coefficient diagnostics run only in explicit ``full`` and ``certificate``
+modes. Native prepared-model cache version three uses the accepted compiler,
+source and schedule identities plus the current fitted readout. It stores
+compressed opaque model data, avoiding repeated JSON-string escaping of the
+complete export or hashing unchanged coefficients when weights change. Native model data are
+reused across changed structures; shared scratch workspaces are protected by
+their existing locks. A new source definition still pays its first
+coefficient-construction cost.
+
+The native atomistic evaluator consumes the stored numerical schedule directly.
+Torch polynomial tables are created only if the Torch polynomial route is used,
+and its derivative table is created only when derivatives are requested.
+Scikit-learn is imported when a selected fitting method needs it. Passing an
+accepted compiler object reuses it directly, and its numerical schedule shares
+the compiler-owned coefficient tables. Nested writes to accepted records are
+rejected immediately. ``to_dict()`` returns a separate editable tree; loading
+that tree creates a new checked record. Existing saved model formats and
+coefficient coordinates are unchanged. A fresh
+process still loads its libraries, metadata and native model, so a populated
+coefficient cache does not imply zero startup cost or a fixed process memory
+bound.
 
 Empty tagged assignments
 ------------------------
@@ -270,6 +407,15 @@ coordinates and reload through ASE. Existing supported ordinary ACE and tagged
 linear exports target LAMMPS. Shell-density LAMMPS is deferred. Published tagged
 models retain their original coefficient coordinates and deployed evaluator;
 new intermediate conventions must not reinterpret their saved weights.
+
+New normalized role/path coefficients use the shared canonical split convention
+``canonical_split_role_paired_angular_paths_v2``. Saved normalized-path version-1
+arrays retain their own coordinates during loading. The representation planner
+supplies actual intermediate subgroup labels before materialization. Application
+code must consume those labels and arrays together, rather than substitute newly
+constructed coefficients under an older model's weights. The independent global
+coefficient cache is shared across physical bindings; changed atomic structures
+do not invalidate immutable abstract maps.
 
 General tagged-image V4 exports require a CPU ML-YE3T executable or an
 ABI-matched plugin containing the V4 loader. Older V2/V3-only builds and the

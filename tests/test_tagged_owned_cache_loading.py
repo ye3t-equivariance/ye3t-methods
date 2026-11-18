@@ -55,6 +55,19 @@ def test_supplied_caller_tree_remains_isolated(general_descriptor):
     assert cached.metadata["tagged_cauchy_image_compiled"].self_hash == original.self_hash
 
 
+def test_supplied_accepted_object_is_reused_without_serialization(general_descriptor, monkeypatch):
+    import ye3t.couplings.tagged_cauchy_image as core
+    original = general_descriptor.metadata["tagged_cauchy_image_compiled"]
+    def forbidden(*args, **kwargs):
+        pytest.fail("Passing an accepted compiler object must not export or rehash it")
+    monkeypatch.setattr(type(original), "to_dict", forbidden)
+    monkeypatch.setattr(core, "_tagged_artifact_content_hash", forbidden)
+    config = configuration(general_descriptor, artifact=original)
+    config["tagged_cauchy_image"]["compiler_validation"] = "integrity"
+    cached = YE3TDescriptors.ye3t_basis(config)
+    assert cached.metadata["tagged_cauchy_image_compiled"] is original
+
+
 def test_owned_file_tree_still_rejects_changed_proof(general_descriptor, tmp_path):
     original = Path(general_descriptor.metadata["tagged_cauchy_image_config"]["compiled_cache_dir"])
     source = next(original.glob("*.json"))

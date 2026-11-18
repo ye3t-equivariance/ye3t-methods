@@ -49,12 +49,12 @@ def prepared_tagged_model(model):
     from .tagged_cauchy_image import export_tagged_cauchy_image_model, _payload_hash
 
     evaluator = model.evaluator
-    # Public compiler validation checks mutations while reusing completed checks.
-    evaluator.compiled.validate(compiler_validation=evaluator.compiler_validation)
+    # Evaluator construction already accepts and owns these immutable records.
+    # Only the readout and physical model additions can change during fitting.
     request = {
         "compiler": evaluator.compiled.self_hash,
-        "source": evaluator.source_plan,
-        "program": evaluator.program,
+        "source": evaluator.source_plan["source_plan_hash"],
+        "program": evaluator.program["program_hash"],
         "species": list(model.species_order),
         "beta": {name: model.beta_by_species[name].detach().cpu().tolist()
                  for name in model.species_order},
@@ -62,6 +62,8 @@ def prepared_tagged_model(model):
         "references": model.reference_terms,
         "fit_metadata": getattr(model, "fit_metadata", {}),
     }
+    if getattr(model, "support_groups", ()):
+        request["support_groups"] = model.support_groups
 
     def build():
         with tempfile.TemporaryDirectory(prefix="ye3t_native_export_") as directory:
@@ -76,7 +78,7 @@ def prepared_tagged_model(model):
     # TODO(validation-terminology): migrate the store's serialized certificate
     # field with its reader compatibility policy; this is a validation record.
     resolved = YE3TArtifactStore(mode=getattr(evaluator, "native_cache_mode", None)).resolve(
-        "tagged_native_model", "ye3t_prepared_tagged_model_v2",
+        "tagged_native_model", "ye3t_prepared_tagged_model_v3",
         {"model_content": _payload_hash(request)}, build,
         certificate={"passed": True, "checks": {"compiler_identity": True}},
         required_certificate_checks=("compiler_identity",))

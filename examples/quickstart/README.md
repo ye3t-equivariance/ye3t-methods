@@ -15,6 +15,21 @@ Ranks and angular limits are specified once in `representation`; the physical
 catalogue inherits them. `nmax_per_rank` controls physical radial counts,
 whereas `eta_max_per_rank` controls repeated-index patterns.
 
+`explicit_catalogue_descriptors.py` shows generated Cu/Ni ranks one through
+three plus a Cu-centered rank-four content. Supply aligned `chemical`, `radial`
+and `angular` lists in `basis.catalogue.explicit_labels`; `center` selects root
+chemistry separately. `generated_ranks=[]` selects only explicit contents.
+The example inspects independent counts and compiler-selected intermediates,
+then evaluates the actual periodic structure. The existing scalar fit workflow
+uses the same Basis and preserves the selected columns on save/load/export.
+
+`ye3t_methods.config.preset_config(kind, species=[...], cutoff_A=...)` returns
+an editable seven-section dictionary for `density`, `tagged` or `shell_density`.
+Inspect or print it, edit bond cutoffs and rank limits, then pass it to the same
+representation/Basis workflow. Presets are independent dictionaries and do not
+build coupling coefficients. See `docs/linear_standardization.rst` for explicit
+labels, optional multiset variations and supported source combinations.
+
 Use `runtime.evaluator="torch"` with `neighbors="ase"` when native extensions
 are unavailable, or `native_cpu` for the faster tagged evaluator. Reload and
 scoring follow the same config. Both accept symmetric 3×3 stresses or ASE Voigt
@@ -28,7 +43,7 @@ python multispecies_tagged_fit.py
 ```
 
 Copy this file anywhere after installing `ye3t` and `ye3t-methods[examples]`.
-The file reads ASE structures, displays a coefficient-free catalogue preview,
+The file reads ASE structures, displays an exact independent catalogue count,
 fits training-normalized ridge, scores held-out structures, saves/reloads the
 model and writes a YE3T LAMMPS potential and input. Change `targets.energy` and
 `targets.forces` to the names in your dataset. The demonstration uses an 80/20
@@ -58,6 +73,14 @@ occurs in the shared compiler before coefficient materialization.
 `eta_max_per_rank` limits distinct non-angular identities in a product; it does
 not cap the total physical species/radial dictionary. Preview raw multiplicities
 are before physical-image reduction and can exceed the final descriptor count.
+The exact count uses analytical rules when available and cached exact source
+images for other finite selections. Initial counting can therefore construct
+source coefficients; the report identifies that work. Evaluation reuses the
+selected inventory without rank discovery. Use
+`basis.catalogue.repeated_content_summary()` for a coefficient-free structural
+preview. `basis.tensor_product.source_profile="inclusive_moments"` is the
+default. `"distinct_occurrences"` selects singleton tags and a fully distinct
+background for supported pooled scalar shifted-Jacobi sources.
 
 For ordinary density using the same shifted-Jacobi radial family, replace
 `basis.tensor_product` with `{"kind": "density"}`. This is the shared compiler's

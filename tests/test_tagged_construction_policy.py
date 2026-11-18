@@ -41,11 +41,12 @@ def test_configured_cold_warm_and_supplied_artifact_skip_full_replay(monkeypatch
     def forbidden(*args, **kwargs):
         pytest.fail("Normal configured tagged construction entered independent proof replay")
     monkeypatch.setattr(general, "_replay_general_artifact", forbidden)
+    monkeypatch.setattr("ye3t_methods.atomistic.tagged_cauchy_image._validate_forward_adjoint", forbidden)
     config, representation, runtime = _inputs()
     cold = Basis.from_config(config, representation=representation, runtime=runtime)
     expected = cold.create(_atoms())
     compiled = cold._descriptor.metadata["tagged_cauchy_image_compiled"]
-    assert cold._descriptor.metadata["tagged_cauchy_image_evaluator"].compiler_validation == "certificate"
+    assert cold._descriptor.metadata["tagged_cauchy_image_evaluator"].compiler_validation == "integrity"
     warm = Basis.from_config(config, representation=representation, runtime=runtime)
     np.testing.assert_allclose(warm.create(_atoms()), expected, atol=1e-12, rtol=1e-12)
     supplied = Basis.from_config(config, representation=representation, runtime=runtime,
@@ -86,10 +87,10 @@ def test_single_rank_limit_route_preserves_source_and_applies_actual_restriction
 
 def test_rank_eight_public_explicit_phi_cluster_uses_trusted_numeric_constructor(monkeypatch):
     import ye3t.global_coupler as global_coupler
-    from ye3t.representations import young_subgroup_specht_coupling as consumer
+    from ye3t.representations import numeric_subduction as reference
     def forbidden(*args, **kwargs):
         pytest.fail("Public typed numeric construction entered a generic solver")
-    monkeypatch.setattr(consumer, "numeric_subduction_nullspace", forbidden)
+    monkeypatch.setattr(reference, "numeric_subduction_nullspace", forbidden)
     calls = []
     construct = global_coupler._build_cached_young_subgroup_specht_coupling
     def canonical(*args, **kwargs):

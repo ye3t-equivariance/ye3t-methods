@@ -89,18 +89,19 @@ def test_native_round_trip_rejects_corrupted_reloaded_output(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('evaluator', ['auto', 'torch', 'reference'])
-def test_tagged_explicit_neighbors_rejected_before_fit_or_materialization(monkeypatch, evaluator):
+def test_tagged_unsupported_neighbors_rejected_before_fit_or_materialization(monkeypatch, evaluator):
     from ye3t_methods import linear_fitting
 
     cfg = tagged_config()
-    cfg['runtime'].update(evaluator=evaluator, neighbors='ase')
+    cfg['runtime'].update(evaluator=evaluator, neighbors='matscipy')
     cfg['model'] = {'kind': 'linear', 'fit': {'solver': 'ridge', 'objective': 'physical_mse',
         'alpha': .03, 'weights': {'energy': 1., 'forces': 1.}},
         'reference_energy': {'per_species_E0_eV': {'Ni': 0.}, 'fit_E0': False}}
     cfg['targets'] = {'energy': 'energy', 'forces': 'forces', 'stress': None}
     cfg['validation'] = {'checks': ['round_trip']}
     basis = Basis.from_config(cfg['basis'],
-        representation=YE3TRepresentation.from_config(cfg['representation']), runtime=cfg['runtime'])
+        representation=YE3TRepresentation.from_config(cfg['representation']), runtime=cfg['runtime'],
+        _check_optional_dependencies=False)
     assert basis.resolution.capability_report['basis_create_available'] is False
     assert basis.resolution.capability_report['selected_evaluator'] is None
 
@@ -109,5 +110,30 @@ def test_tagged_explicit_neighbors_rejected_before_fit_or_materialization(monkey
 
     monkeypatch.setattr(linear_fitting, 'fit_physical_linear_model', forbidden)
     monkeypatch.setattr(Basis, '_materialize_configured', forbidden)
-    with pytest.raises(ValueError, match="requires runtime.neighbors='auto'.*native_cpu"):
+    with pytest.raises(ValueError, match="supports auto or ase neighbors; use native_cpu for matscipy"):
         LinearModel(basis).fit([atoms_fixture()], config=cfg)
+
+
+@pytest.mark.parametrize('evaluator', ['auto', 'torch', 'reference'])
+def test_tagged_ase_neighbors_fit_and_round_trip(tmp_path, monkeypatch, evaluator):
+    import ase.neighborlist
+    import ye3t_methods.atomistic.tagged_cauchy_native as native
+    cfg = tagged_config()
+    cfg['runtime'].update(evaluator=evaluator, neighbors='ase')
+    calls = []
+    neighbor_list = ase.neighborlist.neighbor_list
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return neighbor_list(*args, **kwargs)
+
+    monkeypatch.setattr(ase.neighborlist, 'neighbor_list', counted)
+    monkeypatch.setattr(native, 'neighbor_list', counted)
+    cfg, basis, frames, _, _ = fitting_data(tmp_path, config=cfg)
+    assert basis.resolution.capability_report['basis_create_available'] is True
+    assert basis.resolution.capability_report['selected_neighbors'] == 'ase'
+    cfg['model']['fit'] = {'solver': 'ridge', 'objective': 'physical_mse',
+        'alpha': .03, 'weights': {'energy': .3, 'forces': .7, 'stress': .2}}
+    model = LinearModel(basis).fit(frames, config=cfg)
+    assert calls
+    assert model._fitted.fit_metadata['configured_validation']['results']['round_trip'] == {'passed': True}

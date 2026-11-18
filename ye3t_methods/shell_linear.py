@@ -146,12 +146,25 @@ def resolve_shell_basis(config, representation, runtime):
         raise ValueError("A fixed linear basis has no hidden sectors.")
     catalogue = deepcopy(config["catalogue"])
     _keys(catalogue, {"ranks", "nmax_per_rank", "lmax_per_rank", "max_source_blocks",
-        "source_block_partitions_by_rank", "shell_occupancies_by_rank", "source_contents_by_rank"}, "catalogue")
+        "source_block_partitions_by_rank", "shell_occupancies_by_rank", "source_contents_by_rank",
+        "explicit_labels", "generated_ranks"}, "catalogue")
     ranks, lmax = _catalogue_limits(catalogue, representation)
     if ranks != tuple(representation.ranks):
         raise ValueError("Scalar moment catalogue ranks must match representation.ranks.")
     nmax = _rank_map(catalogue["nmax_per_rank"], ranks, "nmax_per_rank", 1)
-    catalogue.update(ranks=list(ranks), lmax_per_rank=lmax)
+    explicit = None
+    if "explicit_labels" in catalogue:
+        if not shell or "source_contents_by_rank" in catalogue:
+            raise ValueError("Friendly shell labels require shell_density and replace the advanced source_contents_by_rank input.")
+        from ye3t.couplings.catalogue_inputs import normalize_explicit_labels
+        explicit = normalize_explicit_labels(catalogue.pop("explicit_labels"), species=species,
+            source_family_id=radial["family"])
+        if any(row["rank"] not in ranks or any(channel["l"] > lmax[row["rank"]]
+               for channel in row["channels"]) or any(row.get("tag_counts", (0,))) for row in explicit):
+            raise ValueError("Explicit shell contents require configured ranks/angular limits and zero atom tags.")
+    elif "generated_ranks" in catalogue:
+        raise ValueError("generated_ranks selects the generated part of an explicit/generated union.")
+    catalogue.update(ranks=list(ranks), nmax_per_rank=nmax, lmax_per_rank=lmax)
     capacity = representation.to_dict()["uncoupled_factor_inputs"]
     for rank in ranks:
         if (("eta_count_per_rank" in capacity
@@ -174,7 +187,9 @@ def resolve_shell_basis(config, representation, runtime):
     evaluator = runtime.get("evaluator", "auto")
     if evaluator not in {"auto", "native", "torch"} or runtime.get("neighbors", "ase") != "ase":
         raise ValueError("Scalar moment runtime uses auto/native/torch evaluation and ASE neighbors.")
-    source = (couplings.shell_filtered_source_plan(radial["family"], max(nmax.values()),
+    radial_count = max(max(nmax.values()), max((channel["radial_channel"] + 1
+        for row in explicit or () for channel in row["channels"]), default=0))
+    source = (couplings.shell_filtered_source_plan(radial["family"], radial_count,
         max(lmax.values()), radial["shells"], radial.get("orthogonalization"),
         evaluation_coordinates="physical_shells", include_background=radial.get("include_background", False))
         if shell else None)
@@ -192,6 +207,23 @@ def resolve_shell_basis(config, representation, runtime):
     if shell:
         catalogue.update(source_family_plan=source,
             basis_coordinates="formal_cauchy", shell_role_action="permutation")
+    center_reports = None
+    if explicit is not None:
+        def additions(center=None):
+            result = {}
+            for row in explicit:
+                if center is not None and row["center"] != center:
+                    continue
+                result.setdefault(str(row["rank"]), []).append({
+                    "channels": [{**channel, "source_family_id": source["family_id"]} for channel in row["channels"]],
+                    "block_sizes": row["block_sizes"], "tag_counts": [0],
+                    **({"intermediates": row["intermediates"]} if "intermediates" in row else {})})
+            return result
+        catalogue.setdefault("generated_ranks", list(ranks))
+        center_reports = {center: couplings.count(couplings.tagged_cauchy_carriers_request(
+            catalogue={**catalogue, "additional_source_contents_by_rank": additions(center)}, species=species))
+            for center in species}
+        catalogue["additional_source_contents_by_rank"] = additions()
     request = couplings.tagged_cauchy_carriers_request(catalogue=catalogue, species=species)
     report = couplings.count(request)
     if not report["multiplet_count"] or report["physical_image_rank"] != report["multiplet_count"]:
@@ -205,6 +237,14 @@ def resolve_shell_basis(config, representation, runtime):
         "warnings": [], "capability_report": {"basis_create_available": True,
             "requested_neighbors": "ase", "component_count_status": {source_kind: "exact_compiler_count"}},
         "multiplet_count": report["multiplet_count"]}
+    if center_reports is not None:
+        payload["center_coordinates"] = {center: [label["coordinate_id"]
+            for group in value["graph_inventory"] for label in group["full_path"]["coordinates"]]
+            for center, value in center_reports.items()}
+        report = {**report, "by_center": {center: value["multiplet_count"]
+                                         for center, value in center_reports.items()},
+                  "component_name": source_kind, "center_coordinates": payload["center_coordinates"],
+                  "all_centers": sum(value["multiplet_count"] for value in center_reports.values())}
     encoded = _bytes(payload)
     return BasisResolution(encoded.decode(), hashlib.sha256(encoded).hexdigest()), report
 
@@ -300,6 +340,9 @@ def bind_shell_runtime(basis, plan):
     basis._labels = tuple(labels)
     basis._shell_compiler_hash = plan["source_catalogue_hash"]
     basis._shell_runtime_plan = plan
+    if "center_coordinates" in basis._resolved:
+        from .basis_selection import bind_selected_shell_centers
+        bind_selected_shell_centers(basis)
 
 
 def _batched_shell_gradients(source, density, types, displacement, edges, derivatives, stress, *, edge_rows=False):
@@ -531,6 +574,8 @@ def fit_shell_model(model, frames, regularization, method, sklearn_params,
     blocks, nrows, cache_hits = [], 0, 0
     from .atomistic.cache.linear_regression import cached_linear_geometry_row
     identity = _bytes({"source": "shell_linear_design_v1", "cutoff_A": basis.cutoff,
+        **({"pair_cutoffs_A": basis._resolved["pair_cutoffs_A"]}
+           if "pair_cutoffs_A" in basis._resolved else {}),
         "species": species, "compiler": basis._shell_compiler_hash,
         "forces": bool(weights[1]), "stress": bool(weights[2])})
     for atoms, composition in zip(frames, counts):
@@ -719,7 +764,8 @@ def read_shell_model(payload):
         raise ValueError("Scalar moment saved source, coordinates or compiler identity differs from canonical construction.")
     beta = np.asarray(payload["beta"], dtype=float)
     offsets = payload["reference_energies"]
-    if (beta.shape != (len(basis.elements)*len(basis.labels),) or not np.isfinite(beta).all()
+    runtime_width = len(getattr(basis, "_runtime_basis", basis).labels)
+    if (beta.shape != (len(basis.elements)*runtime_width,) or not np.isfinite(beta).all()
             or set(offsets) != set(basis.elements) or not np.isfinite(list(offsets.values())).all()):
         raise ValueError("Invalid saved shell weights or species offsets.")
     model = LinearModel(basis, reference_energies=offsets)

@@ -53,7 +53,9 @@ config = {
             },
             "chemical": {"kind": "explicit"},
         },
-        "tensor_product": {"kind": "tagged", "tag_counts_per_rank": {
+        "tensor_product": {"kind": "tagged", "source_profile": "inclusive_moments",
+            # Or "distinct_occurrences": one factor per tag, all neighbors distinct.
+            "tag_counts_per_rank": {
             1: [0], 2: [0], 3: [2], 4: [2], 5: [2], 6: [2], 7: [2], 8: [2]}},
         "catalogue": {
             # Ranks and angular limits come from representation below.
@@ -106,7 +108,9 @@ config = {
 started = perf_counter()
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
-print("coefficient-free catalogue preview", basis.catalogue.counts()["by_component"], flush=True)
+catalogue = basis.catalogue.counts()
+print("independent features per center", catalogue["exact_total_per_center"], flush=True)
+print("planning used source coefficients", catalogue["coefficient_materialization_performed"], flush=True)
 input_path = Path(config["metadata"]["training_structures"]).expanduser()
 if not input_path.is_file():
     raise FileNotFoundError(f"Provide labelled extxyz data at {input_path}, or edit metadata.training_structures.")

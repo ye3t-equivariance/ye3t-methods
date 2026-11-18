@@ -624,24 +624,26 @@ def _density_physical_source_sha256(site_basis_config, elements, cutoff, type_ma
 
 
 def _tagged_labels(records, tensor_order, raw_labels, raw_from_image=None):
+    from ye3t.couplings.lifted_cauchy_scalar import _freeze_json
+
     if raw_from_image is None:
         by_id = {str(item["raw_opportunity_id"]): item for item in raw_labels}
     else:
         by_feature = [[] for _ in records]
         for raw_label, terms in zip(raw_labels, raw_from_image, strict=True):
             for term in terms:
-                opportunity = deepcopy(raw_label)
-                opportunity["image_coefficient"] = deepcopy(term["coefficient"])
+                opportunity = _freeze_json(raw_label)
+                opportunity["image_coefficient"] = _freeze_json(term["coefficient"])
                 by_feature[int(term["feature_index"])].append(opportunity)
     labels = []
     for index, record in enumerate(records):
         opportunities = (tuple(by_feature[index]) if raw_from_image is not None else tuple(
-            deepcopy(by_id[str(item["raw_opportunity_id"])]) for item in record["contributors"]))
+            _freeze_json(by_id[str(item["raw_opportunity_id"])]) for item in record["contributors"]))
         labels.append(FeatureLabel(index, "tagged_cauchy_image", f"tagged-image:{index}", {
             "N": int(record.get("tensor_order", tensor_order)),
             "L": 0,
             "M": 0,
-            "compiler_coordinate_provenance": deepcopy(record),
+            "compiler_coordinate_provenance": _freeze_json(record),
             "compiler_raw_opportunities": opportunities,
         }))
     return tuple(labels)
@@ -1270,6 +1272,12 @@ class Basis:
             raise ValueError("A Cauchy compiler request requires a tagged component.")
         from ye3t.couplings import tagged_cauchy_image_request
 
+        if "explicit_contents" in component:
+            from .config import _explicit_tagged_request
+            from ye3t.couplings import count
+            # Counting resolves the finite raw caps used by the same compiler.
+            return deepcopy(count(_explicit_tagged_request(self._resolved, component)).request)
+
         ranks = tuple(int(rank) for rank in component["ranks"])
         summary = self.catalogue.repeated_content_summary()["by_component"][component["name"]]
         record_counts = {
@@ -1277,12 +1285,24 @@ class Basis:
                       for row in summary if row["rank"] == rank)
             for rank in ranks
         }
-        preview = self.catalogue.counts()["by_component"][component["name"]]
-        raw_by_rank = preview["raw_opportunities_by_rank"]
+        supplied = getattr(self, "_compiled_cauchy_artifact", None)
+        if supplied is not None:
+            from ye3t.couplings import CompiledTaggedCauchyImage
+            if not isinstance(supplied, CompiledTaggedCauchyImage):
+                supplied = CompiledTaggedCauchyImage.from_dict(supplied, compiler_validation="integrity")
+                self._compiled_cauchy_artifact = supplied
+            raw_by_rank = {rank: 0 for rank in ranks}
+            for label in supplied.plan.report.labels:
+                rank = int(label["tensor_order"])
+                raw_by_rank[rank] = raw_by_rank.get(rank, 0) + 1
+        else:
+            preview = self.catalogue.counts()["by_component"][component["name"]]
+            raw_by_rank = preview["raw_opportunities_by_rank"]
         if any(record_counts[rank] < 1 or raw_by_rank.get(rank, 0) < 1
                for rank in ranks):
             raise ValueError("Configured tagged basis has no source records or raw opportunities.")
         catalogue = {
+            **({"source_profile": component["source_profile"]} if "source_profile" in component else {}),
             "nmax_per_rank": component["nmax_per_rank"],
             "lmax_per_rank": component["lmax_per_rank"],
             "source_block_partitions_by_rank": component["source_block_partitions_by_rank"],
@@ -1690,6 +1710,9 @@ class Basis:
         raw_by_rank = {rank: int(catalogue["max_features_per_rank"][str(rank)])
                        for rank in ranks}
         raw_count = sum(raw_by_rank.values())
+        if "explicit_contents" in component:
+            from ye3t.couplings import count
+            raw_count = count(request).raw_label_count
         # Use the existing production polynomial evaluator for configured
         # auto/native requests; explicit tensor/reference requests remain
         # available for independent comparisons.
@@ -1705,6 +1728,7 @@ class Basis:
                                else "integrity")
         if (len(ranks) == 1 and supplied_artifact is None and cache_mode == "auto"
                 and "intermediate_selection" not in catalogue
+                and "source_profile" not in catalogue
                 and "chemical_patterns_by_rank" not in catalogue
                 and not any(name in catalogue for name in ("eta_max_per_rank", "retained_max_per_rank"))):
             rank = ranks[0]
@@ -1761,6 +1785,10 @@ class Basis:
         descriptor.metadata["tagged_cauchy_image_evaluator"].neighbors = self._resolved["runtime"]["neighbors"]
         self._descriptor = descriptor
         self._labels = labels
+
+        if "explicit_contents" in component:
+            from .basis_selection import bind_selected_centers
+            bind_selected_centers(self, compiled)
 
     @classmethod
     def _from_density_bundle(cls, bundle, cutoff, type_map):
@@ -1883,6 +1911,11 @@ class Basis:
             payload.get("raw_coordinate_labels", payload.get("raw_labels")),
             payload.get("raw_from_image") if "catalogue" in request else None,
         )
+        basis._loaded_tagged_model = model
+        selection = (model.fit_metadata or {}).get("basis_selection")
+        if selection is not None:
+            from .basis_selection import bind_selected_centers
+            bind_selected_centers(basis, model.evaluator.compiled, saved=selection)
         return basis
 
     @classmethod
@@ -2008,6 +2041,12 @@ class Basis:
             raise ValueError("derivatives must be False, True, 'full', or 'summed'.")
         if self.source == "configured":
             self._materialize_configured()
+        if getattr(self, "_compiler_scalar", False):
+            from .shell_linear import materialize_shell_basis
+            materialize_shell_basis(self)
+        if hasattr(self, "_center_selection"):
+            from .basis_selection import selected_create
+            return selected_create(self, atoms, derivatives)
         if derivatives:
             mode = "summed" if derivatives == "summed" else "full"
             if self.source == "portable_linear":
@@ -3438,6 +3477,8 @@ class LinearModel:
             materialize_shell_basis(self.basis)
         if self.basis._descriptor is None and self.basis.source != "combined_scalar":
             raise RuntimeError("Fit requires a constructed Basis, not one reloaded from an artifact.")
+        if hasattr(self.basis, "_center_selection"):
+            raise ValueError("Root-selected explicit bases use the standardized config with fit.objective='physical_mse'; an optional linear regressor can be supplied to fit.")
         prepared = _prepared_training_structures(
             structures, energy_key, force_key, stress_key, force_weight, stress_weight,
         )

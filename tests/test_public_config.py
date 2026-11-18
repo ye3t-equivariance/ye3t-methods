@@ -1601,7 +1601,7 @@ def test_tagged_preview_marks_physical_image_count_pending():
     assert basis.resolution.capability_report["component_count_status"]["main"] == "unsupported_tagged_source_family"
 
 
-def test_shifted_jacobi_tagged_preview_reports_raw_upper_bound_only(monkeypatch):
+def test_shifted_jacobi_single_moment_preview_reports_exact_inventory(monkeypatch):
     import ye3t.couplings
 
     rep, config, runtime = _config()
@@ -1617,14 +1617,15 @@ def test_shifted_jacobi_tagged_preview_reports_raw_upper_bound_only(monkeypatch)
         patch.setattr(ye3t.couplings, "compile", lambda *args, **kwargs: pytest.fail("compiled during preview"))
         basis = Basis.from_config(config, representation=rep, runtime=runtime)
         result = basis.catalogue.counts()["by_component"]["main"]
-    assert result["status"] == "raw_upper_bound_deferred_to_compile"
+    assert result["status"] == "exact_independent_pooled_inventory"
     assert result["raw_opportunity_count"] == 1
     assert result["physical_image_upper_bound"] == 1
-    assert result["exact_image_count"] is None
+    assert result["exact_image_count"] == 1
 
 
 def test_single_species_tagged_config_materializes_compiler_image(monkeypatch, tmp_path):
     import ye3t.couplings
+    from ye3t.couplings import tagged_cauchy_general as general
 
     rep, config, runtime = _config()
     config["single_factors"]["species"] = ["Ni"]
@@ -1638,14 +1639,26 @@ def test_single_species_tagged_config_materializes_compiler_image(monkeypatch, t
                "cache": {"mode": "auto"}, "dtype": "float64", "device": "cpu"}
     monkeypatch.setenv("YE3T_CACHE_DIR", str(tmp_path))
     with monkeypatch.context() as patch:
-        patch.setattr(ye3t.couplings, "compile", lambda *args, **kwargs: pytest.fail("compiled during preview"))
+        # Exact source-image planning may construct local coefficient maps.
+        # The final descriptor artifact remains deferred until materialization.
+        patch.setattr(general, "_general_compile", lambda *args, **kwargs: pytest.fail("materialized during preview"))
         basis = Basis.from_config(config, representation=rep, runtime=runtime)
         preview = basis.catalogue.counts()["by_component"]["main"]
     assert basis.resolution.capability_report["basis_create_available"] is True
-    assert preview["exact_image_count"] is None
+    assert preview["exact_image_count"] > 0
+    assert preview["independent_inventory"]["rule"] == "exact_source_image_ldl_v1"
+    assert preview["coefficient_materialization_performed"] is True
+    def forbidden_source_plan(*args, **kwargs):
+        raise AssertionError("Preview and materialization must share one exact source-image plan")
+    with monkeypatch.context() as patch:
+        patch.setattr(general, "_build_general_source_image_inventory", forbidden_source_plan)
+        # This is the request the evaluator will consume, including conventions.
+        materialized_report = ye3t.couplings.count(basis.cauchy_compiler_request())
+        assert materialized_report.exact_image_dimension == preview["exact_image_count"]
     atoms = Atoms("Ni4", positions=((0, 0, 0), (1.5, 0.2, 0.4),
                                    (-0.3, 1.6, 0.7), (0.8, -0.4, 1.8)))
     rows = np.asarray(basis.create(atoms))
+    assert rows.shape[1] == preview["exact_image_count"]
     assert basis.source == "tagged_cauchy_image"
     assert basis.resolution.capability_report["selected_evaluator"] == "reference"
     assert basis.resolution.capability_report["selected_neighbors"] == (
@@ -3167,7 +3180,7 @@ def test_tagged_config_runtime_capabilities(runtime_change, available, tmp_path,
     assert [label.identity for label in cached_basis.labels] == [label.identity for label in basis.labels]
 
 
-def test_tagged_raw_preview_is_not_physical_image_dimension(monkeypatch, tmp_path):
+def test_tagged_preview_distinguishes_raw_and_exact_counts(monkeypatch, tmp_path):
     from ye3t.couplings import compile, plan, tagged_cauchy_image_request
 
     rep, config, runtime = _config()
@@ -3192,7 +3205,7 @@ def test_tagged_raw_preview_is_not_physical_image_dimension(monkeypatch, tmp_pat
     compiled = compile(plan(request))
     assert preview["raw_opportunity_count"] == 3
     assert preview["physical_image_upper_bound"] == 3
-    assert preview["exact_image_count"] is None
+    assert preview["exact_image_count"] == 1
     assert len(compiled.payload["image_rows"]) == 1
     monkeypatch.setenv("YE3T_CACHE_DIR", str(tmp_path))
     rows = basis.create(Atoms("H2", positions=((0, 0, 0), (1.2, 0, 0))))
