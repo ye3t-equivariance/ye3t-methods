@@ -6,7 +6,7 @@ from ase import Atoms
 from ye3t import YE3TRepresentation
 from ye3t_methods import Basis
 
-config = {
+cfg_ye3t = config = {
     'metadata': {
         'schema': 'ye3t_config_v1',
         'name': 'chemical_encoding',

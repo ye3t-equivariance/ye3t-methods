@@ -1,0 +1,134 @@
+name: ye3t-methods CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  release-tests:
+    name: ${{ matrix.mode }} release tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [python-screening, native-cpu]
+    env:
+      YE3T_BUILD_CUDA_EXTENSION: "0"
+      YE3T_ENABLE_CPP_RUNTIME_JIT: "0"
+      YE3T_ENABLE_EXECUTION_PLAN_JIT: "0"
+      CUDA_VISIBLE_DEVICES: ""
+      MAX_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require private YE3T checkout token
+        env:
+          YE3T_REPOSITORY_TOKEN: ${{ secrets.YE3T_REPOSITORY_TOKEN }}
+        run: |
+          if [ -z "$YE3T_REPOSITORY_TOKEN" ]; then
+            echo "::error::Configure a fine-grained YE3T_REPOSITORY_TOKEN secret with read-only access to ye3t-equivariance/ye3t."
+            exit 1
+          fi
+      - name: Check out YE3T source
+        uses: actions/checkout@v4
+        with:
+          repository: ye3t-equivariance/ye3t
+          token: ${{ secrets.YE3T_REPOSITORY_TOKEN }}
+          path: .ci/ye3t
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build prerequisites
+        run: |
+          python -m pip install "setuptools>=77,<82" wheel
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install and check Python screening packages
+        if: matrix.mode == 'python-screening'
+        env:
+          YE3T_SKIP_CPP_EXTENSION: "1"
+          YE3T_METHODS_BUILD_NATIVE: "0"
+        run: |
+          python -m pip install .ci/ye3t --no-build-isolation
+          python -m pip install ".[dev]" --no-build-isolation
+      - name: Run strict Python screening and configured source request checks
+        if: matrix.mode == 'python-screening'
+        working-directory: ${{ runner.temp }}
+        env:
+          YE3T_SKIP_CPP_EXTENSION: "1"
+        run: |
+          tests="$GITHUB_WORKSPACE/tests"
+          core="$GITHUB_WORKSPACE/.ci/ye3t/tests"
+          python -P -m pytest -c "$GITHUB_WORKSPACE/pyproject.toml" --junitxml=python-screening.xml \
+            "$core/test_native_constructor_release.py" \
+            "$tests/test_catalogue_plan_requests.py" \
+            "$tests/test_strict_catalogue_preview.py" \
+            "$tests/test_tagged_multipole_input_caps.py" \
+            "$tests/test_construction_policy.py" \
+            "$tests/test_ordinary_catalogue_plan_reuse.py" \
+            "$tests/test_configured_density_cache.py::test_configured_ordinary_density_cache_replay_and_policy" \
+            "$tests/test_shared_linear_geometry_cache.py" \
+            "$tests/test_descriptor_membership_reuse.py" \
+            "$tests/test_supplied_factor_staging.py" \
+            "$tests/test_shell_linear.py::test_auto_shell_evaluation_without_native_matches_torch_and_keeps_native_strict" \
+            "$tests/test_shell_linear.py::test_planning_is_coefficient_free_and_retains_paired_types" \
+            "$tests/test_shell_linear.py::test_shell_construction_backend_policy_is_deferred_to_build" \
+            "$tests/test_imports.py" \
+            "$tests/test_planning_optional_imports.py" \
+            "$tests/test_catalogue_role_blocks.py" \
+            "$tests/test_catalogue_angular_mean.py" \
+            "$tests/test_catalogue_preview_labels.py" \
+            "$tests/test_product_dag_commuting_words.py" \
+            "$tests/test_shell_source_cache_policy.py::test_shell_radial_cache_policy_reaches_core[ye3t_methods]" \
+            "$tests/test_canonical_multipole_coordinates.py" \
+            "$tests/test_a_s_role_adapter.py" \
+            "$tests/test_explicit_row_cache.py" \
+            "$tests/test_site_basis_vjp_memory.py"
+          python "$core/test_native_constructor_release.py" python-screening.xml
+      - name: Install CPU-native packages
+        if: matrix.mode == 'native-cpu'
+        run: |
+          python -m pip install .ci/ye3t --no-build-isolation
+          python -m pip install ".[dev,fit]" --no-build-isolation
+      - name: Run installed density, tagged and shell CPU smoke
+        if: matrix.mode == 'native-cpu'
+        working-directory: ${{ runner.temp }}
+        run: |
+          tests="$GITHUB_WORKSPACE/tests"
+          core="$GITHUB_WORKSPACE/.ci/ye3t"
+          python "$core/cmake/smoke_installed_package.py"
+          YE3T_REQUIRE_NATIVE=1 python -P -m pytest -c "$GITHUB_WORKSPACE/pyproject.toml" \
+            --junitxml=native-package.xml "$core/tests/test_native_constructor_release.py"
+          python "$core/tests/test_native_constructor_release.py" native-package.xml
+          YE3T_TAGGED_C_API_LIBRARY=$(python -P -c 'from ye3t_methods.atomistic.tagged_cauchy_native import _bundled_native_library_path; print(_bundled_native_library_path())')
+          test -f "$YE3T_TAGGED_C_API_LIBRARY"
+          export YE3T_TAGGED_C_API_LIBRARY
+          python -P -m pytest -c "$GITHUB_WORKSPACE/pyproject.toml" --junitxml=native-sources.xml \
+            "$tests/test_ordinary_catalogue_plan_reuse.py" \
+            "$tests/test_configured_density_cache.py::test_configured_ordinary_density_cache_replay_and_policy" \
+            "$tests/test_shared_linear_geometry_cache.py" \
+            "$tests/test_descriptor_membership_reuse.py" \
+            "$tests/test_supplied_factor_staging.py" \
+            "$tests/test_public_config.py::test_configured_ordinary_pace_torch_native_energy_force_stress" \
+            "$tests/test_fixed_tag_star_profiles.py::test_profiles_native_values_derivatives_and_saved_model[A-ye3t_methods]" \
+            "$tests/test_fixed_tag_star_profiles.py::test_profiles_native_values_derivatives_and_saved_model[B-ye3t_methods]" \
+            "$tests/test_fixed_tag_star_profiles.py::test_profiles_native_values_derivatives_and_saved_model[B_mixed-ye3t_methods]" \
+            "$tests/test_tagged_construction_policy.py::test_configured_cold_warm_and_supplied_artifact_skip_full_replay" \
+            "$tests/test_tagged_startup_reuse.py::test_native_tagged_file_values_without_tensor_imports" \
+            "$tests/test_tagged_startup_reuse.py::test_atomistic_native_route_never_packs_unused_torch_tables" \
+            "$tests/test_shell_linear.py::test_native_shell_rows_match_tensor_reference[cpu]" \
+            "$tests/test_shell_linear.py::test_shell_linear_fit_reload_forces_stress_and_ase" \
+            "$tests/test_imports.py" \
+            "$tests/test_planning_optional_imports.py" \
+            "$tests/test_catalogue_role_blocks.py" \
+            "$tests/test_catalogue_angular_mean.py" \
+            "$tests/test_catalogue_preview_labels.py" \
+            "$tests/test_product_dag_commuting_words.py" \
+            "$tests/test_shell_source_cache_policy.py::test_shell_radial_cache_policy_reaches_core[ye3t_methods]" \
+            "$tests/test_canonical_multipole_coordinates.py" \
+            "$tests/test_a_s_role_adapter.py" \
+            "$tests/test_explicit_row_cache.py" \
+            "$tests/test_site_basis_vjp_memory.py"
+          python "$core/tests/test_native_constructor_release.py" native-sources.xml

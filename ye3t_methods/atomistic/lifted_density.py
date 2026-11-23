@@ -7526,9 +7526,9 @@ class HybridACELiftedDensityCalculator(_ASECalculatorBase):
             if ace_cutoff is None:
                 raise ValueError("ace_cutoff is required when ace_bundle is supplied.")
             try:
-                from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarCalculator
+                from ye3t_methods.ace.linear_ace import LinearACEScalarCalculator
             except Exception:  # pragma: no cover - local import fallback
-                from .ace.linear_ace import LinearACEScalarCalculator
+                from ye3t_methods.ace.linear_ace import LinearACEScalarCalculator
             ace_kwargs = {} if ace_calculator_kwargs is None else dict(ace_calculator_kwargs)
             self.ace_calculator = LinearACEScalarCalculator(
                 ace_bundle,
@@ -7780,10 +7780,9 @@ def save_hybrid_ace_lifted_density_ase_bundle(
 
 
 def load_hybrid_ace_lifted_density_ase_bundle(path, *, map_location="cpu"):
-    from ye3t_methods._saved_model_compat import ensure_saved_model_imports
+    from ye3t_methods._saved_model_compat import load_saved_model
 
-    ensure_saved_model_imports()
-    payload = torch.load(Path(path), map_location=map_location)
+    payload = load_saved_model(Path(path), map_location=map_location)
     if payload.get("format") != "hybrid_ace_lifted_density_ase_bundle":
         raise ValueError("Unsupported hybrid ACE/lifted-density bundle format.")
     model = HybridACELiftedDensityEnergyModel(HybridACELiftedDensityConfig.from_dict(payload["config"]))

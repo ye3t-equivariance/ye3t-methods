@@ -9,7 +9,7 @@ from ye3t import YE3TRepresentation
 from ye3t_methods import Basis
 
 
-config = {
+cfg_ye3t = config = {
     'metadata': {
         'schema': 'ye3t_config_v1',
         'name': 'ni_tagged_descriptors',
@@ -67,6 +67,7 @@ config = {
         },
     },
     'runtime': {
+        'construction': {'backend': 'auto'},  # Or 'cpp' / 'python'; separate from evaluation.
         'evaluator': 'native_cpu',
         'neighbors': 'ase',
         'cache': {'mode': 'auto'},
@@ -82,6 +83,8 @@ system = config["metadata"]["system"]
 atoms = bulk(system["element"], system["crystal"], a=system["lattice_parameter_A"], cubic=True)
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
+planned = basis.catalogue.plan().preflight_counts()
+print("catalogue status / count / bound", planned["status"], planned["count"], planned["upper_bound"])
 descriptors = basis.create(atoms)
 
 print(basis)

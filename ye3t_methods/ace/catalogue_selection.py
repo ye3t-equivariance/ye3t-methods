@@ -7,9 +7,9 @@ from ye3t.core.basis.validation import (
     count_canonical_leaf_labelings,
     iter_canonical_leaf_labelings,
 )
-from ye3t.couplings import count as count_couplings
-from ye3t.couplings import normalize_compact_label
+from ye3t.couplings import plan as plan_couplings
 from ye3t.couplings import symmetric_power_materialization_resource_report
+from ye3t.couplings.construction_policy import CONSTRUCTION_BACKENDS, resolve_construction_backend
 
 
 def _stable_hash(value):
@@ -95,7 +95,13 @@ def _normalized_request(basis):
             + ", ".join(sorted(str(value) for value in unknown_compiler))
         )
     compiler.setdefault("coefficient_materialization", "exact")
-    compiler.setdefault("constructor_backend", "python")
+    if "constructor_backend" in compiler:
+        legacy_backend = compiler["constructor_backend"]
+        if isinstance(legacy_backend, str):
+            legacy_backend = legacy_backend.strip().lower()
+        if not isinstance(legacy_backend, str) or legacy_backend not in {"python", "cpp", "cpp_low_memory"}:
+            raise ValueError("compiler.constructor_backend must be python, cpp, or cpp_low_memory.")
+        compiler["constructor_backend"] = legacy_backend
     compiler.setdefault("coordinate_contract", "pace_compatible_exact")
     compiler.setdefault("maximum_exact_symbolic_bytes", 256 * 1024 * 1024)
     compiler["maximum_exact_symbolic_bytes"] = int(
@@ -113,6 +119,8 @@ def _normalized_request(basis):
         "compiler": compiler,
         "eta_max": {order: _value_by_order(basis["eta_max_per_rank"], order)
                     for order in tensor_orders} if "eta_max_per_rank" in basis else {},
+        "l_mean_max": {order: _value_by_order(basis["l_mean_max_per_rank"], order)
+                       for order in tensor_orders} if "l_mean_max_per_rank" in basis else {},
     }
 
 
@@ -129,6 +137,7 @@ def linear_catalogue_preflight(basis):
             range(request["lmax"][tensor_order] + 1),
             multiplicity_partitions=request["partitions"][tensor_order],
             eta_max=request["eta_max"].get(tensor_order),
+            l_mean_max=request["l_mean_max"].get(tensor_order),
         )
         total += int(count)
         rows.append(
@@ -163,6 +172,8 @@ def linear_catalogue_preflight(basis):
         }
     if request["eta_max"]:
         identity["eta_max_per_rank"] = {str(key): value for key, value in request["eta_max"].items()}
+    if request["l_mean_max"]:
+        identity["l_mean_max_per_rank"] = {str(key): value for key, value in request["l_mean_max"].items()}
     return {
         "schema": "ye3t_linear_catalogue_preflight_v1",
         "coefficient_compilation_performed": False,
@@ -224,6 +235,7 @@ def _candidate_contents(request, tensor_order):
         range(request["lmax"][tensor_order] + 1),
         multiplicity_partitions=request["partitions"][tensor_order],
         eta_max=request["eta_max"].get(tensor_order),
+        l_mean_max=request["l_mean_max"].get(tensor_order),
     )
     maximum = request["compiler"]["maximum_exact_symbolic_bytes"]
     return tuple(sorted(values, key=lambda value: _content_sort_key(value, maximum)))
@@ -396,33 +408,23 @@ def resolve_tagged_content_schedule(basis, catalogue_id="generated_tagged_cauchy
     return schedule, manifest
 
 
-def _component(tensor_order, n_tuple, l_tuple):
-    report = count_couplings(
+def _component(tensor_order, n_tuple, l_tuple, membership_plans):
+    fixed_plan = plan_couplings(
         content=tuple(n_tuple),
         input_Ls=tuple(l_tuple),
         target_L=0,
         target_permutation="trivial",
         carrier="ACE_density",
         tree_schedule="balanced",
-        validation_scope="counts",
-        metadata={"consumer": "ye3t_methods.atomistic.ace.catalogue_selection"},
+        work_policy="no_coefficients",
     )
-    labels = tuple(
-        sorted(
-            (
-                normalize_compact_label(value)
-                for value in report.labels_for_target(0)
-            ),
-            key=lambda value: (
-                value.rank,
-                value.n_tuple,
-                value.l_tuple,
-                value.internal_Ls,
-                value.tree_type,
-                value.basis_key,
-            ),
-        )
-    )
+    counts = fixed_plan.preflight_counts(kind="abstract")
+    if counts["status"] != "exact":
+        raise ValueError(f"Ordinary density multiplicity is unavailable: {counts['reason']}.")
+    if not counts["count"]:
+        return None
+    labels = tuple(fixed_plan.iter_labels())
+    membership_plans[(tuple(n_tuple), tuple(l_tuple), 0, "balanced")] = fixed_plan
     return {
         "tensor_order_N": int(tensor_order),
         "n": [int(value) for value in n_tuple],
@@ -435,11 +437,12 @@ def _component(tensor_order, n_tuple, l_tuple):
         "maximum_exact_symbolic_workspace_bytes": _content_resource_bytes(
             (n_tuple, l_tuple)
         ),
-        "coupling_convention_hash": str(report.convention_hash),
+        "coupling_convention_hash": fixed_plan._ordinary_manifest_identity(
+            validation_scope="counts", metadata={"consumer": "ye3t_methods.ace.catalogue_selection"}),
     }
 
 
-def _round_robin_components(request, maximum_features, target_parity=None):
+def _round_robin_components(request, maximum_features, membership_plans, target_parity=None):
     contents = {
         order: iter(
             content for content in _candidate_contents(request, order)
@@ -459,8 +462,8 @@ def _round_robin_components(request, maximum_features, target_parity=None):
             except StopIteration:
                 continue
             next_active.append(tensor_order)
-            component = _component(tensor_order, n_tuple, l_tuple)
-            if component["descriptor_count"]:
+            component = _component(tensor_order, n_tuple, l_tuple, membership_plans)
+            if component is not None:
                 components.append(component)
                 feature_count += component["descriptor_count"]
         active = next_active
@@ -468,10 +471,11 @@ def _round_robin_components(request, maximum_features, target_parity=None):
 
 
 def resolve_ordinary_scalar_catalogues(basis, catalogue_id="generated_linear_ace",
-                                       target_parity=None):
+                                       target_parity=None, *, construction_backend=None,
+                                       _membership_plans=None):
     """Resolve nested ordinary scalar catalogues from user-level content caps.
 
-    Labels and multiplicities come exclusively from ``ye3t.couplings.count``.
+    Labels and multiplicities come exclusively from ``ye3t.couplings.plan``.
     No coupling coefficients are materialized by this function. The even
     parity source is compatible with the current ordinary scalar compiler.
     None preserves historical SO(3) selection, which can include odd rows
@@ -481,8 +485,27 @@ def resolve_ordinary_scalar_catalogues(basis, catalogue_id="generated_linear_ace
     if target_parity not in {None, "even"}:
         raise ValueError("target_parity must be None or 'even'.")
     request = _normalized_request(basis)
+    compiler = request["compiler"]
+    legacy_backend = compiler.get("constructor_backend")
+    if construction_backend is not None:
+        if (not isinstance(construction_backend, str)
+                or construction_backend not in CONSTRUCTION_BACKENDS):
+            raise ValueError("runtime.construction.backend must be auto, cpp, or python.")
+        if legacy_backend is not None and legacy_backend != construction_backend:
+            raise ValueError("runtime.construction.backend conflicts with compiler.constructor_backend.")
+    requested_backend = construction_backend or legacy_backend or "auto"
+    if compiler["coordinate_contract"] == "pace_frozen_exact":
+        if requested_backend not in {"auto", "cpp"}:
+            raise ValueError("pace_frozen_exact requires constructor_backend='cpp'.")
+        requested_backend = "cpp"
+    effective_backend = resolve_construction_backend(
+        "cpp" if requested_backend == "cpp_low_memory" else requested_backend,
+        family="ace_factorized")
+    compiler["constructor_backend"] = (
+        requested_backend if requested_backend == "cpp_low_memory" else effective_backend)
     maximum_target = max(request["targets"])
-    components = _round_robin_components(request, maximum_target,
+    membership_plans = {} if _membership_plans is None else _membership_plans
+    components = _round_robin_components(request, maximum_target, membership_plans,
                                           target_parity=target_parity)
     rows = []
     prefix_stops = []

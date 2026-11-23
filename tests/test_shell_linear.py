@@ -57,7 +57,7 @@ def test_shell_distinct_eta_and_retained_limits_reach_compiler():
     assert catalogue["eta_max_per_rank"] == {"2": 1, "4": 1}
     assert catalogue["retained_max_per_rank"] == {"2": 1, "4": 2}
     assert catalogue["nmax_per_rank"] == {"2": 2, "4": 2}
-    assert basis.catalogue.counts()["multiplet_count"] > 0
+    assert couplings.count(basis.cauchy_compiler_request())["multiplet_count"] > 0
 
 
 @pytest.fixture(autouse=True)
@@ -85,7 +85,7 @@ def test_fixed_background_physical_binding_and_mixed_scalar_derivatives(shells, 
             {"neighbor_species": "Ni", "radial_channel": 0, "l": 1}]}]},
         shell_occupancies_by_rank={rank: weights})
     basis = basis_from(cfg)
-    report = basis.catalogue.counts()
+    report = couplings.count(basis.cauchy_compiler_request())
     assert report["multiplet_count"] == report["physical_image_rank"] > 0
     atoms = atoms_fixture()
     rows = shell_geometry(basis, atoms, True, True)
@@ -123,7 +123,7 @@ def test_explicit_shell_contents_through_basis_and_position_derivatives():
             {"neighbor_species": "Ni", "radial_channel": 0, "l": 1}]}]},
         shell_occupancies_by_rank={4: [[2, 2]]})
     basis = basis_from(cfg)
-    report = basis.catalogue.counts()
+    report = couplings.count(basis.cauchy_compiler_request())
     assert report["multiplet_count"] == report["physical_image_rank"] > 0
     for record in report["selected_records"]:
         coupling = record["request"]["coupling_request"]
@@ -144,13 +144,84 @@ def test_explicit_shell_contents_through_basis_and_position_derivatives():
 def test_planning_is_coefficient_free_and_retains_paired_types(monkeypatch):
     cfg = config()
     with monkeypatch.context() as patch:
+        patch.setenv("YE3T_CACHE_MODE", "off")
         patch.setattr(couplings, "compile", lambda *a, **k: pytest.fail("count compiled coefficients"))
+        patch.setattr(couplings, "count", lambda *a, **k: pytest.fail("screening allocated coordinates"))
         basis = basis_from(cfg)
-        count = basis.catalogue.counts()
+        preview = basis.catalogue.counts()
+        assert preview["label_allocations"] == 0
+        assert not preview["source_image_resolution_performed"]
+        assert preview["status"] == "exact"
+        assert preview["source_domain"] == "arbitrary_finite_coordination_on_the_open_radial_angular_domain"
+        source_plan = basis.cauchy_compiler_request()["catalogue"]["source_family_plan"]
+        assert preview["source_independence_evidence"] == source_plan["plan_hash"]
+    count = couplings.count(basis.cauchy_compiler_request())
     assert count["physical_image_rank"] == count["multiplet_count"] > 4
+    assert preview["physical_multiplet_count"] == count["physical_image_rank"]
     values = basis.create(atoms_fixture())
     assert values.shape == (4, count["multiplet_count"])
     assert any(any(tuple(k) != (sum(k),) for k in row.as_dict()["compiler_label"]["block_kappas"]) for row in basis.labels)
+
+
+def test_shell_construction_backend_policy_is_deferred_to_build(monkeypatch):
+    from ye3t_methods import shell_linear
+    from ye3t_methods.config import resolve_basis_config
+
+    cfg = config(ranks=(2,), shells=2)
+    cfg["runtime"].update(construction={"backend": "cpp"},
+                          resource_limits={"maximum_fixed_contents": 1})
+    probes = []
+
+    def resolve_backend(requested, *, family):
+        probes.append((requested, family))
+        raise RuntimeError("unavailable test constructor")
+
+    monkeypatch.setattr(shell_linear, "resolve_construction_backend", resolve_backend)
+    rep = YE3TRepresentation.from_config(cfg["representation"])
+    resolution = resolve_basis_config(cfg["basis"], rep, cfg["runtime"])
+    basis = basis_from(cfg)
+    assert basis.resolution.sha256 == resolution.sha256
+    screening = basis.catalogue.counts()
+    expected = basis.catalogue.plan().preflight_counts(limits={"maximum_fixed_contents": 1})
+    for key in ("status", "count", "upper_bound", "reason"):
+        assert screening[key] == expected[key]
+    assert probes == []
+    with pytest.raises(RuntimeError, match="unavailable test constructor"):
+        basis.create(atoms_fixture())
+    assert probes == [("cpp", "shell")]
+
+
+def test_auto_shell_evaluation_without_native_matches_torch_and_keeps_native_strict(monkeypatch):
+    from ye3t.runtime import execution_plan
+
+    calls = []
+
+    def unavailable():
+        calls.append(True)
+        return None
+
+    def forbidden_native():
+        raise RuntimeError("native evaluator unavailable in this fixture")
+
+    monkeypatch.setattr(execution_plan, "_prebuilt_extension", unavailable)
+    monkeypatch.setattr(execution_plan, "_load_extension", forbidden_native)
+    cfg = config()
+    cfg["runtime"]["construction"] = {"backend": "python"}
+    automatic = basis_from(cfg)
+    counts = automatic.catalogue.counts()
+    assert not calls and counts["label_allocations"] == 0
+    actual = automatic.create(atoms_fixture())
+    actual_rows = shell_geometry(automatic, atoms_fixture(), derivatives=True, stress=True)
+    assert automatic.backend == "torch" and calls == [True]
+    cfg["runtime"]["evaluator"] = "torch"
+    reference = basis_from(cfg)
+    np.testing.assert_array_equal(actual, reference.create(atoms_fixture()))
+    expected_rows = shell_geometry(reference, atoms_fixture(), derivatives=True, stress=True)
+    for key in ("energy", "forces", "stress"):
+        np.testing.assert_array_equal(actual_rows[key], expected_rows[key])
+    cfg["runtime"]["evaluator"] = "native"
+    with pytest.raises(RuntimeError, match="native evaluator unavailable"):
+        basis_from(cfg).create(atoms_fixture())
 
 
 def test_shell_linear_fit_reload_forces_stress_and_ase(tmp_path, monkeypatch):
@@ -259,7 +330,7 @@ def test_streamed_shell_model_json_preserves_existing_format(tmp_path, monkeypat
     cfg = config(ranks=(2, 3, 4), shells=2)
     cfg["runtime"]["compiled_cache_dir"] = str(tmp_path / "sources")
     basis = basis_from(cfg)
-    assert len(basis.labels) == basis.catalogue.counts()["multiplet_count"]
+    assert len(basis.labels) == couplings.count(basis.cauchy_compiler_request())["multiplet_count"]
     assert basis._shell_compiled is None
     materialize_shell_basis(basis, catalogue=True)
     streamed = basis._shell_compiled

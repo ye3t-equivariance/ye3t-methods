@@ -1,5 +1,6 @@
 
 from dataclasses import field
+from math import fsum
 import os
 
 import torch
@@ -90,8 +91,19 @@ class ProductDAG:
             return node_index
 
         for descriptor_index, (rows, coeffs) in enumerate(zip(compiled.channel_rows_cpu, compiled.coeffs_cpu)):
+            coefficients_by_word = {}
             for row, coeff in zip(rows.tolist(), coeffs.tolist()):
                 if not row:
+                    continue
+                # Root identities already include the complete source binding.
+                # Their scalar products commute, so combine identical words
+                # before evaluating phases or constructing derivative nodes.
+                word = tuple(sorted(int(index) for index in row))
+                coefficients_by_word.setdefault(word, []).append(complex(coeff))
+            for row, coefficients in coefficients_by_word.items():
+                coeff = complex(fsum(value.real for value in coefficients),
+                                fsum(value.imag for value in coefficients))
+                if coeff == 0:
                     continue
                 current = int(row[0])
                 for channel_index in row[1:]:
@@ -142,7 +154,8 @@ def product_dag_from_compiled_cached(compiled, *, descriptor_count):
     if cache is None:
         cache = {}
         setattr(compiled, "_product_dag_cache", cache)
-    key = int(descriptor_count)
+    key = ("commuting_bound_roots_v2", int(descriptor_count))
+    cache.pop(int(descriptor_count), None)  # Retire pre-canonical cached wiring.
     dag = cache.get(key)
     if dag is None:
         dag = ProductDAG.from_compiled_descriptors(compiled, descriptor_count=descriptor_count)

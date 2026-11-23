@@ -15,7 +15,7 @@ from ye3t_methods import Basis, LinearModel
 
 fixtures = Path(__file__).resolve().parents[1] / "quickstart" / "fixtures"
 workflow = Path(os.environ.get("YE3T_WORKFLOW_ROOT", "~/ye3t-workflows")).expanduser()
-config = {
+cfg_ye3t = config = {
     'metadata': {
         'schema': 'ye3t_config_v1',
         'name': 'ni_tagged_large_fit',

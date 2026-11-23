@@ -158,7 +158,7 @@ low-level ACE API can build an appropriate PACE-compatible source.
 Do not treat a readable ``.yace`` descriptor file as proof that a fitted model
 matches a LAMMPS-PACE runtime convention.
 
-The ``ye3t_methods.atomistic.ace.yace`` helpers ``YACEFunction``, ``read_yace``,
+The ``ye3t_methods.ace.yace`` helpers ``YACEFunction``, ``read_yace``,
 ``read_yace_functions``, and ``write_yace`` handle the normalized descriptor
 file representation. A function records its central type ``mu0``, rank,
 neighbor types ``mus``, radial indices ``ns``, angular indices ``ls``, magnetic

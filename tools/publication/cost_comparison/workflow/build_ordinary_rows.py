@@ -15,8 +15,8 @@ from ye3t_methods.atomistic import (
     YE3TRepresentation,
     save_linear_ace_ase_bundle,
 )
-from ye3t_methods.atomistic.ace.lammps_export import compile_ordinary_scalar_catalogue
-from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarModelBundle, export_scalar_bundle_to_yace
+from ye3t_methods.ace.lammps_export import compile_ordinary_scalar_catalogue
+from ye3t_methods.ace.linear_ace import LinearACEScalarModelBundle, export_scalar_bundle_to_yace
 from ye3t_methods.atomistic.equivariant_calc import ACECovariantEvaluator
 
 import build_rows as run_screen

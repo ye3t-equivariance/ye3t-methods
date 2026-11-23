@@ -9,7 +9,7 @@ from ase.build import bulk
 from ye3t import YE3TRepresentation
 from ye3t_methods import Basis
 
-config = {'metadata': {'schema': 'ye3t_config_v1',
+cfg_ye3t = config = {'metadata': {'schema': 'ye3t_config_v1',
               'name': 'ni_phi_rank8',
               'status': 'experimental',
               'system': {'element': 'Ni',
@@ -62,6 +62,7 @@ config = {'metadata': {'schema': 'ye3t_config_v1',
                          'selection': {'coupling_paths': [{'young_kappa': ['(4)', '(4)'],
                                                            'Lambda': [0, 2]}]}}},
  'runtime': {'evaluator': 'torch',
+             'construction': {'backend': 'auto'},
              'neighbors': 'ase',
              'cache': {'mode': 'off'},
              'dtype': 'float64',

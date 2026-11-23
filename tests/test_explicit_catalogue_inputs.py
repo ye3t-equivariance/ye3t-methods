@@ -8,7 +8,7 @@ import pytest
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 
-from ye3t import YE3TRepresentation
+from ye3t import YE3TRepresentation, couplings
 from ye3t_methods import Basis, LinearModel
 from ye3t_methods.config import preset_config
 
@@ -24,7 +24,7 @@ def consumer(request, monkeypatch):
     monkeypatch.setattr(request.module, "preset_config", config_module.preset_config)
     if request.param == "ye3t_ace" and not os.environ.get("YE3T_TAGGED_C_API_LIBRARY"):
         # Exercise the same supported C ABI with an explicitly supplied library;
-        # the ACE compatibility installation may not bundle its optional build.
+        # the experimental ACE installation may omit the optional native build.
         native = importlib.import_module(request.param + ".tagged_cauchy_native")
         if native._bundled_native_library_path() is None:
             from ye3t_methods.atomistic.tagged_cauchy_native import _bundled_native_library_path
@@ -56,11 +56,12 @@ def build(config):
 def test_cached_tagged_request_reuses_inventory_and_adopts_legacy_name(tmp_path, monkeypatch, feature_limit):
     import importlib
     import ye3t.couplings as couplings
+    import ye3t.couplings.tagged_artifact_cache as artifact_cache
     import ye3t.couplings.tagged_cauchy_general as general
 
     package = Basis.__module__.split(".")[0]
     prefix = package + (".atomistic" if package == "ye3t_methods" else "")
-    descriptors = importlib.import_module(prefix + ".ace.descriptors").YE3TDescriptors
+    descriptors = importlib.import_module(package + ".ace.descriptors").YE3TDescriptors
     representation = importlib.import_module(prefix + ".representations").YE3TRepresentation
     catalogue = {
         "nmax_per_rank": {1: 1, 2: 1}, "lmax_per_rank": {1: 0, 2: 0},
@@ -76,24 +77,39 @@ def test_cached_tagged_request_reuses_inventory_and_adopts_legacy_name(tmp_path,
     first = descriptors.ye3t_basis(config)
     compiled = first.metadata["tagged_cauchy_image_compiled"]
     request = couplings.tagged_cauchy_image_request(catalogue=catalogue, species=("H",))
-    path = tmp_path / (request["request_hash"] + ".json")
-    legacy = tmp_path / (compiled.plan.report.convention_hash + ".json")
-    assert path.is_file()
-    path.replace(legacy)
+    legacy_request = tmp_path / (request["request_hash"] + ".json")
+    alias = tmp_path / (request["request_hash"] + ".ref")
+    payload = tmp_path / (compiled.plan.report.convention_hash + ".json")
+    assert tuple(tmp_path.glob("*.json")) == (payload,)
+    assert json.loads(alias.read_text())["artifact_hash"] == compiled.self_hash
+
+    # A convention-keyed payload without the new reference is a supported
+    # legacy layout. Resolve it without relocating its coefficient file.
+    alias.unlink()
     migrated = descriptors.ye3t_basis(config)
     assert migrated.metadata["tagged_cauchy_image_compiled"].self_hash == compiled.self_hash
-    assert path.is_file() and not legacy.exists()
-    assert len(list(tmp_path.glob("*.json"))) == 1
+    assert alias.is_file() and payload.is_file() and not legacy_request.exists()
 
     def no_rebuild(*args, **kwargs):
         raise AssertionError("cache hit reconstructed its inventory or coefficients")
 
     monkeypatch.setattr(general, "_general_count", no_rebuild)
     monkeypatch.setattr(couplings, "compile", no_rebuild)
+    monkeypatch.setattr(artifact_cache, "compile_tagged_cauchy_image", no_rebuild)
     cached = descriptors.ye3t_basis(config)
     assert cached.metadata["tagged_cauchy_image_compiled"].self_hash == compiled.self_hash
+
+    # A real old request-key payload is also sufficient for count-free
+    # adoption, and must leave one authoritative coefficient file behind.
+    payload.replace(legacy_request)
+    alias.unlink()
+    adopted = descriptors.ye3t_basis(config)
+    assert adopted.metadata["tagged_cauchy_image_compiled"].self_hash == compiled.self_hash
+    assert tuple(tmp_path.glob("*.json")) == (payload,)
+    assert alias.is_file() and not legacy_request.exists()
     atoms = Atoms("HH", positions=[[0, 0, 0], [.8, .2, .1]])
     np.testing.assert_array_equal(cached.create(atoms), first.create(atoms))
+    np.testing.assert_array_equal(adopted.create(atoms), first.create(atoms))
 
 
 def geometry():
@@ -156,10 +172,12 @@ def test_root_selected_combined_components_reject_before_wrong_fitting_columns()
         build(config)
 
 
-def test_explicit_shell_rejects_inadmissible_content_before_materialization():
+def test_explicit_shell_rejects_inadmissible_content_before_materialization(monkeypatch):
     config = preset_config("shell_density", species=["Ni"], cutoff_A=4.)
     config["basis"]["catalogue"]["explicit_labels"] = [{
         "center": "Ni", "chemical": ["Ni", "Ni"], "radial": [0, 0], "angular": [0, 2]}]
+    monkeypatch.setattr(couplings, "count", lambda *a, **k: pytest.fail("validation allocated coordinates"))
+    monkeypatch.setattr(couplings, "compile", lambda *a, **k: pytest.fail("validation compiled coefficients"))
     with pytest.raises(ValueError, match="no admissible coupling path"):
         build(config)
 
@@ -232,21 +250,37 @@ def test_selected_fit_round_trip_and_export(tmp_path, backend):
     assert model.export_lammps(tmp_path / "export.ye3t.json").exists()
 
 
-def test_shell_explicit_union_counts_derivatives_and_round_trip(tmp_path):
+def test_shell_explicit_union_counts_derivatives_and_round_trip(tmp_path, monkeypatch):
     config = preset_config("shell_density", species=["H", "O"], cutoff_A=4.)
     selection = selected_config()
     config["representation"] = selection["representation"]
     config["basis"]["catalogue"] = selection["basis"]["catalogue"]
     config["runtime"].update(evaluator="torch", cache={"mode": "off"})
     config["model"]["reference_energy"]["fit_E0"] = False
-    basis = build(config)
-    counts = basis.catalogue.counts()
-    assert counts["by_center"]["O"] > counts["by_center"]["H"]
+    with monkeypatch.context() as patch:
+        patch.setenv("YE3T_CACHE_MODE", "off")
+        patch.setattr(couplings, "count", lambda *a, **k: pytest.fail("screening allocated coordinates"))
+        patch.setattr(couplings, "compile", lambda *a, **k: pytest.fail("screening compiled coefficients"))
+        basis = build(config)
+        preview = basis.catalogue.counts()
+        assert preview["label_allocations"] == 0
+        assert preview["status"] == "exact"
+        assert not preview["coefficient_materialization_performed"]
+    component, = basis.catalogue.plan().to_dict()["request"]["components"]
+    counts = {group["center"]: couplings.count(group["request"])["multiplet_count"]
+              for group in component["groups"]}
+    assert preview["count"] == preview["component_count"] == sum(counts.values())
+    assert counts["O"] > counts["H"]
+    root_labels = list(basis.catalogue.plan().iter_labels())
+    assert [row["center"] for row in root_labels] == [center for center in ("H", "O")
+                                                       for _ in range(counts[center])]
     suggestions = basis.catalogue.intermediates(center="O")["shell_density"]
-    assert len(suggestions["labels"]) == counts["by_center"]["O"]
+    assert len(suggestions["labels"]) == counts["O"]
     assert not suggestions["coefficient_materialization_performed"]
     values, jacobian = basis.create(geometry(), derivatives="summed")
-    assert values.shape[1] == len(basis.labels) == counts["all_centers"]
+    assert values.shape[1] == len(basis.labels) == sum(counts.values())
+    assert [label.identity for label in basis.labels] == [row["center"] + ":" + row["label"]["coordinate_id"]
+                                                          for row in root_labels]
     for index, label in enumerate(basis.labels):
         absent = np.asarray(geometry().get_chemical_symbols()) != label.as_dict()["central_species"]
         assert np.count_nonzero(values[absent, index]) == 0
@@ -268,6 +302,9 @@ def test_explicit_mixed_angular_tagged_content_preserves_nontrivial_intermediate
         "center": "O", "chemical": ["H"] * 4, "radial": [0, 0, 1, 1],
         "angular": [1, 1, 1, 1], "tag_counts": [2]}])
     basis = build(config)
+    first = basis.catalogue.counts()["by_component"]["main"]
+    assert first["coefficient_materialization_performed"] is False
+    basis.catalogue.plan().resolve_physical_image()
     preview = basis.catalogue.counts()["by_component"]["main"]
     assert preview["by_center"]["H"] == 2
     assert preview["by_center"]["O"] > 2

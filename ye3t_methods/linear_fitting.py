@@ -43,7 +43,7 @@ def _scalar_geometry_row(basis, atoms, forces, stress):
             from .shell_linear import shell_geometry
             result = shell_geometry(basis, atoms, forces, stress)
             return {key: result[key] for key in shapes}
-        from .atomistic.ace.linear_ace import _linear_ace_geometry_row
+        from .ace.linear_ace import _linear_ace_geometry_row
         descriptor = basis._descriptor
         result = _linear_ace_geometry_row(atoms,
             evaluator=descriptor.ace_descriptor.calculator.evaluator,
@@ -117,7 +117,7 @@ def _fold_assignments(frames, settings):
 def fit_physical_linear_model(model, structures, request, *, regressor=None):
     """Fit configured scalar models using shared rows and training-only folds."""
     from .linear import _prepared_training_structures, _bind_density_public_labels
-    from .atomistic.ace.linear_ace import LinearACEScalarModelBundle
+    from .ace.linear_ace import LinearACEScalarModelBundle
     from .atomistic.tagged_cauchy_image import TaggedCauchyImageLinearModel
 
     basis = model.basis
@@ -128,9 +128,30 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
     reference_weights = request.get("normalization_weights") or {
         "energy": request["energy_weight"], "forces": request["force_weight"],
         "stress": request["stress_weight"]}
+    kinds = ("energy", "forces", "stress")
+    structures = list(structures)
+    weight_keys = request.get("weight_keys") or {}
+    # Optional per-structure factors from atoms.info multiply each global
+    # weight in both the fitting rows and the training-normalized penalty rows.
+    factors = np.ones((len(structures), len(kinds)))
+    for column, kind in enumerate(kinds):
+        key = weight_keys.get(kind)
+        if key is None:
+            continue
+        for index, atoms in enumerate(structures):
+            value = getattr(atoms, "info", {}).get(key)
+            if value is None:
+                raise ValueError(f"Structure {index} lacks weight factor atoms.info[{key!r}].")
+            value = float(value)
+            if not np.isfinite(value) or value < 0:
+                raise ValueError(f"Structure {index} weight factor {key!r} must be finite and nonnegative.")
+            factors[index, column] = value
+    fit_weights = np.array([request[f"{name}_weight"] for name in ("energy", "force", "stress")], float)*factors
+    reference_rows = (np.array([reference_weights[kind] for kind in kinds], float)*factors
+                      if normalization else np.zeros_like(factors))
     frames = _prepared_training_structures(structures, request["energy_key"], request["force_key"],
         request["stress_key"], request["force_weight"] or (normalization and reference_weights["forces"]),
-        request["stress_weight"] or (normalization and reference_weights["stress"]))
+        fit_weights[:, 2])
     if not frames or not labels:
         raise ValueError("Fitting requires nonempty structures and independent scalar features.")
     species = basis.elements
@@ -155,9 +176,9 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
             raise ValueError("External regressor parameters must be finite JSON values for portable fit metadata.") from error
         estimator_metadata = {"class": type(regressor).__module__ + "." + type(regressor).__qualname__,
                               "parameters": parameters, "serialized_state": "coefficients_only"}
-        row_count = sum((1 if request["energy_weight"] else 0)
-                        + (3 * len(atoms) if request["force_weight"] else 0)
-                        + (6 if request["stress_weight"] else 0) for atoms in frames)
+        row_count = int(sum((1 if fit_weights[index, 0] else 0)
+                            + (3 * len(atoms) if fit_weights[index, 1] else 0)
+                            + (6 if fit_weights[index, 2] else 0) for index, atoms in enumerate(frames)))
         design_bytes = row_count * (width + 1) * np.dtype(np.float64).itemsize
         if design_bytes > request["max_design_bytes"]:
             raise MemoryError(f"External weighted design needs {design_bytes} bytes for X and y, exceeding max_design_bytes={request['max_design_bytes']}; raise the explicit limit or use streamed ridge.")
@@ -172,36 +193,41 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
     if fit_offsets:
         for held in range(fold_count if fold_count > 1 else 1):
             selected = folds != held if fold_count > 1 else np.ones(len(frames), bool)
+            selected = selected & (fit_weights[:, 0] > 0)
             if np.linalg.matrix_rank(compositions[selected]) != len(species):
                 raise ValueError("Every fitting fold needs independent species compositions for E0.")
     offsets = np.array([model.reference_energies.get(s, 0.) for s in species])
+    keys = (request["energy_key"], request["force_key"], request["stress_key"])
     for index, atoms in enumerate(frames):
         row = _scalar_geometry_row(basis, atoms,
-            bool(request["force_weight"] or (normalization and reference_weights["forces"])),
-            bool(request["stress_weight"] or (normalization and reference_weights["stress"])))
+            bool(fit_weights[index, 1] or reference_rows[index, 1]),
+            bool(fit_weights[index, 2] or reference_rows[index, 2]))
         fold = folds[index]
         blocks = []
-        for kind, weight, key in (("energy", request["energy_weight"], request["energy_key"]),
-                                  ("forces", request["force_weight"], request["force_key"]),
-                                  ("stress", request["stress_weight"], request["stress_key"])):
-            reference_weight = reference_weights[kind] if normalization else 0.
+        for column, (kind, key) in enumerate(zip(kinds, keys)):
+            weight, reference_weight = fit_weights[index, column], reference_rows[index, column]
             if not weight and not reference_weight:
                 continue
             design = np.asarray(row[kind], float).reshape(-1, feature_count)
-            target = np.asarray(atoms.arrays[key] if kind == "forces" else atoms.info[key], float).reshape(-1)
+            components = len(design)
             if fit_offsets:
-                extra = compositions[index:index+1] if kind == "energy" else np.zeros((len(target), len(species)))
+                extra = compositions[index:index+1] if kind == "energy" else np.zeros((components, len(species)))
                 design = np.column_stack((design, extra))
             if kind == "energy":
-                target = (target-compositions[index]@offsets)/len(atoms)
                 design = design/len(atoms)
-            if not np.isfinite(design).all() or not np.isfinite(target).all():
+            if not np.isfinite(design).all():
                 raise FloatingPointError("Physical fitting rows or targets are nonfinite.")
             if reference_weight:
                 reference_norms[fold] = np.hypot(reference_norms[fold],
-                    np.sqrt(reference_weight/len(target))*np.linalg.norm(design[:, :feature_count], axis=0))
+                    np.sqrt(reference_weight/components)*np.linalg.norm(design[:, :feature_count], axis=0))
             if weight:
-                blocks.append(np.sqrt(weight/len(target))*np.column_stack((design, target)))
+                # Targets are read only for rows that enter the fit.
+                target = np.asarray(atoms.arrays[key] if kind == "forces" else atoms.info[key], float).reshape(-1)
+                if kind == "energy":
+                    target = (target-compositions[index]@offsets)/len(atoms)
+                if target.shape != (components,) or not np.isfinite(target).all():
+                    raise FloatingPointError("Physical fitting rows or targets are nonfinite.")
+                blocks.append(np.sqrt(weight/components)*np.column_stack((design, target)))
         # Sequential tall-skinny QR: Demmel et al., arXiv:0809.2407, §§2,4.
         # Independent implementation. Keep the target column to preserve the
         # complete residual norm; no basis coordinate is selected or removed.
@@ -275,6 +301,9 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
         "numerical_solver": "external_full_weighted_design" if external else "streamed_augmented_qr",
         "structure_count": len(frames), "fit_E0": fit_offsets, "per_species_E0_eV": final_offsets,
         "weights": {key: request[name] for key, name in (("energy", "energy_weight"), ("forces", "force_weight"), ("stress", "stress_weight"))},
+        **({"weight_keys": dict(weight_keys), "weighted_structure_counts": {
+            kind: int(np.count_nonzero(fit_weights[:, column])) for column, kind in enumerate(kinds)}}
+           if weight_keys else {}),
         "coordinate_penalty_metric": ("external_estimator_defined_including_E0_corrections" if external else "training_normalized_diagonal" if normalization
                                       else "euclidean_in_saved_compiler_coordinates"),
         "coefficient_penalty_scales": penalty_scales.tolist(),

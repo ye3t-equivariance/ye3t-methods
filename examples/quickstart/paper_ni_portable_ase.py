@@ -8,7 +8,7 @@ from ye3t_methods import LinearModel
 
 
 paper = Path(__file__).resolve().parents[1] / "publication" / "cost_comparison"
-config = {
+cfg_ye3t = config = {
     "metadata": {
         "schema": "ye3t_config_v1", "name": "paper_ni_portable_ase",
         "status": "stable",

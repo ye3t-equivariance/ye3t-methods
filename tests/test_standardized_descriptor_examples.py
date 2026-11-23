@@ -87,7 +87,7 @@ def test_octupole_example_complete_components_and_covariance():
 @pytest.mark.parametrize('backend', ['torch', 'native_cpu'])
 def test_density_model_evaluates_the_exact_public_basis(legacy_missing_policy, backend, tmp_path):
     from ye3t_methods import LinearModel
-    from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarModelBundle
+    from ye3t_methods.ace.linear_ace import LinearACEScalarModelBundle
     from ye3t_methods.linear import _bind_density_public_labels
     if backend == 'native_cpu':
         import os

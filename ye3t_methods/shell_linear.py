@@ -18,8 +18,9 @@ from ase.calculators.calculator import Calculator, all_changes
 from ase.neighborlist import neighbor_list
 
 from ye3t import couplings, YE3TRepresentation
-from .config import BasisResolution, CoupledFactorCataloguePreview, _keys, _rank_map, _radial_config, _catalogue_limits
-from .atomistic.tagged_cauchy_carriers import _TaggedCauchyOccurrenceSource
+from ye3t.couplings.construction_policy import CONSTRUCTION_BACKENDS, resolve_construction_backend
+from .config import (BasisResolution, CoupledFactorCataloguePreview, _keys, _rank_map,
+                     _radial_config, _catalogue_limits, uses_compiler_scalar_config)
 
 
 def _bytes(value):
@@ -100,18 +101,8 @@ def _catalogue_content_hash(compiled):
     return _model_hash(body)
 
 
-def uses_compiler_scalar_config(config):
-    """Select the existing moment-source evaluator from the physical config."""
-    if not isinstance(config, Mapping):
-        return False
-    kind = config.get("tensor_product", {}).get("kind")
-    family = config.get("single_factors", {}).get("radial", {}).get("family")
-    return kind == "shell_density" or (
-        kind == "density" and family == "chebyshev_c2_origin_regular_v1")
-
-
 def resolve_shell_basis(config, representation, runtime):
-    """Resolve the physical scalar image before compiling coefficients."""
+    """Normalize the source and selections without resolving coupling labels."""
     if not isinstance(representation, YE3TRepresentation):
         raise TypeError("Scalar moment basis needs ye3t.YE3TRepresentation.from_config(...).")
     _keys(config, {"single_factors", "tensor_product", "catalogue"}, "basis")
@@ -144,10 +135,12 @@ def resolve_shell_basis(config, representation, runtime):
         raise ValueError("Commuting shell products require the symmetric complete-factor parent.")
     if representation.hidden_sectors is not None:
         raise ValueError("A fixed linear basis has no hidden sectors.")
-    catalogue = deepcopy(config["catalogue"])
+    from ye3t.couplings.catalogue_inputs import _channel_partition_catalogue
+
+    catalogue = _channel_partition_catalogue(deepcopy(config["catalogue"]))
     _keys(catalogue, {"ranks", "nmax_per_rank", "lmax_per_rank", "max_source_blocks",
         "source_block_partitions_by_rank", "shell_occupancies_by_rank", "source_contents_by_rank",
-        "explicit_labels", "generated_ranks"}, "catalogue")
+        "explicit_labels", "generated_ranks", "l_mean_max_per_rank", "role_block_partitions_by_rank"}, "catalogue")
     ranks, lmax = _catalogue_limits(catalogue, representation)
     if ranks != tuple(representation.ranks):
         raise ValueError("Scalar moment catalogue ranks must match representation.ranks.")
@@ -174,7 +167,18 @@ def resolve_shell_basis(config, representation, runtime):
     for name in ("eta_max_per_rank", "retained_max_per_rank"):
         if name in capacity:
             catalogue[name] = capacity[name]
-    _keys(runtime, {"device", "dtype", "evaluator", "neighbors", "compiled_cache_dir", "cache"}, "runtime")
+    _keys(runtime, {"device", "dtype", "evaluator", "neighbors", "compiled_cache_dir", "cache",
+                    "construction", "resource_limits"}, "runtime")
+    construction = runtime.get("construction", {})
+    _keys(construction, {"backend"}, "runtime.construction")
+    backend = construction.get("backend", "auto")
+    if not isinstance(backend, str) or backend not in CONSTRUCTION_BACKENDS:
+        raise ValueError("runtime.construction.backend must be auto, cpp, or python.")
+    limits = runtime.get("resource_limits", {})
+    _keys(limits, {"maximum_fixed_contents"}, "runtime.resource_limits")
+    limit = limits.get("maximum_fixed_contents", 4096)
+    if type(limit) is not int or limit < 1:
+        raise ValueError("runtime.resource_limits.maximum_fixed_contents must be a positive integer.")
     cache = runtime.get("cache", {})
     if (not isinstance(cache, dict) or set(cache) - {"mode", "directory"}
             or cache.get("mode", "auto") not in {"auto", "off", "read_only", "refresh"}):
@@ -191,7 +195,8 @@ def resolve_shell_basis(config, representation, runtime):
         for row in explicit or () for channel in row["channels"]), default=0))
     source = (couplings.shell_filtered_source_plan(radial["family"], radial_count,
         max(lmax.values()), radial["shells"], radial.get("orthogonalization"),
-        evaluation_coordinates="physical_shells", include_background=radial.get("include_background", False))
+        evaluation_coordinates="physical_shells", include_background=radial.get("include_background", False),
+        cache_dir=cache.get("directory"), cache_mode=cache.get("mode"))
         if shell else None)
     selection = representation.to_dict().get("source_sectors")
     if selection is None:
@@ -207,7 +212,7 @@ def resolve_shell_basis(config, representation, runtime):
     if shell:
         catalogue.update(source_family_plan=source,
             basis_coordinates="formal_cauchy", shell_role_action="permutation")
-    center_reports = None
+    center_requests = {}
     if explicit is not None:
         def additions(center=None):
             result = {}
@@ -220,37 +225,28 @@ def resolve_shell_basis(config, representation, runtime):
                     **({"intermediates": row["intermediates"]} if "intermediates" in row else {})})
             return result
         catalogue.setdefault("generated_ranks", list(ranks))
-        center_reports = {center: couplings.count(couplings.tagged_cauchy_carriers_request(
-            catalogue={**catalogue, "additional_source_contents_by_rank": additions(center)}, species=species))
+        center_requests = {center: couplings.tagged_cauchy_carriers_request(
+            catalogue={**catalogue, "additional_source_contents_by_rank": additions(center)}, species=species)
             for center in species}
         catalogue["additional_source_contents_by_rank"] = additions()
     request = couplings.tagged_cauchy_carriers_request(catalogue=catalogue, species=species)
-    report = couplings.count(request)
-    if not report["multiplet_count"] or report["physical_image_rank"] != report["multiplet_count"]:
-        raise ValueError("Scalar moment basis needs a nonempty independent physical scalar image.")
     payload = {"source": source_kind, "species": species, "cutoff_A": cutoff,
         **({"pair_cutoffs_A": {key: row["cutoff_A"] for key, row in radial_cutoffs["pair_parameters"].items()}}
            if "pair_parameters" in radial_cutoffs else {}),
         "representation": representation.to_dict(), "request": request,
-        "runtime": {"device": device, "dtype": "float64", "evaluator": evaluator, "neighbors": "ase"},
+        "runtime": {"device": device, "dtype": "float64", "evaluator": evaluator, "neighbors": "ase",
+                    **({"construction": {"backend": backend}} if construction else {}),
+                    **({"resource_limits": limits} if limits else {})},
         "components": [{"name": source_kind, "kind": source_kind}],
         "warnings": [], "capability_report": {"basis_create_available": True,
-            "requested_neighbors": "ase", "component_count_status": {source_kind: "exact_compiler_count"}},
-        "multiplet_count": report["multiplet_count"]}
-    if center_reports is not None:
-        payload["center_coordinates"] = {center: [label["coordinate_id"]
-            for group in value["graph_inventory"] for label in group["full_path"]["coordinates"]]
-            for center, value in center_reports.items()}
-        report = {**report, "by_center": {center: value["multiplet_count"]
-                                         for center, value in center_reports.items()},
-                  "component_name": source_kind, "center_coordinates": payload["center_coordinates"],
-                  "all_centers": sum(value["multiplet_count"] for value in center_reports.values())}
+            "requested_neighbors": "ase", "component_count_status": {source_kind: "structural_preflight"}},
+        **({"center_requests": center_requests} if center_requests else {})}
     encoded = _bytes(payload)
-    return BasisResolution(encoded.decode(), hashlib.sha256(encoded).hexdigest()), report
+    return BasisResolution(encoded.decode(), hashlib.sha256(encoded).hexdigest())
 
 
 def initialize_shell_basis(basis, config, representation, runtime):
-    resolution, report = resolve_shell_basis(config, representation, runtime)
+    resolution = resolve_shell_basis(config, representation, runtime)
     basis.source = resolution.to_dict()["source"]
     basis._compiler_scalar = True
     basis.elements = tuple(resolution.to_dict()["species"])
@@ -258,7 +254,7 @@ def initialize_shell_basis(basis, config, representation, runtime):
     basis.backend = runtime.get("evaluator", "auto")
     basis._resolution = resolution
     basis._resolved = resolution.to_dict()
-    basis._catalogue = CoupledFactorCataloguePreview(report)
+    basis._catalogue = CoupledFactorCataloguePreview(resolution=resolution)
     basis._construction = {"basis": deepcopy(config), "representation": representation.to_dict(),
                            "runtime": deepcopy(runtime)}
     basis._descriptor = None
@@ -268,14 +264,34 @@ def initialize_shell_basis(basis, config, representation, runtime):
     return basis
 
 
+def _resolve_shell_coordinates(basis):
+    """Validate exact compiler coordinates at the build or saved-model boundary."""
+    report = basis.catalogue._coordinate_report()
+    if not report["multiplet_count"] or report["physical_image_rank"] != report["multiplet_count"]:
+        raise ValueError("Scalar moment basis needs a nonempty independent physical scalar image.")
+    basis._resolved["multiplet_count"] = report["multiplet_count"]
+    if "center_coordinates" in report:
+        basis._resolved["center_coordinates"] = report["center_coordinates"]
+    # The model format records the identity of the resolved coordinate catalogue.
+    # Retain the historical hash inputs for existing weights and model files.
+    saved_resolution = {key: value for key, value in basis._resolved.items() if key != "center_requests"}
+    saved_resolution["capability_report"] = {**saved_resolution["capability_report"],
+        "component_count_status": {basis.source: "exact_compiler_count"}}
+    basis._shell_resolution_sha256 = hashlib.sha256(_bytes(saved_resolution)).hexdigest()
+
+
 @torch.inference_mode(False)
 def materialize_shell_basis(basis, *, catalogue=False):
     # Persistent compiler tensors also serve later force/Jacobian requests.
     if basis._descriptor is not None and (not catalogue or basis._shell_compiled is not None):
         return
-    from .linear import FeatureLabel
     from ye3t.cache.artifacts import YE3TArtifactStore
 
+    requested = basis._resolved["runtime"].get("construction", {}).get("backend", "auto")
+    backend = resolve_construction_backend(requested, family="shell" if basis.source == "shell_density" else "density_multipole")
+    if not hasattr(basis, "_shell_resolution_sha256"):
+        _resolve_shell_coordinates(basis)
+    source_plan = basis.catalogue._union_plan()
     store = YE3TArtifactStore()
     cache_dir = basis._construction["runtime"].get("compiled_cache_dir")
     if cache_dir is None and store.mode != "off":
@@ -284,13 +300,13 @@ def materialize_shell_basis(basis, *, catalogue=False):
         # Export and saved-map verification need the exact canonical sources.
         # Evaluation reuses the compiler's persistent numerical schedule.
         materialize_shell_basis(basis)
-        compiled = couplings.compile(basis._resolved["request"],
+        compiled = source_plan.materialize(construction_backend=backend,
             cache_dir=cache_dir, stream_sources=store.mode != "off")
         # Explicit exact-map verification retains the expanded representation.
         # Its storage identity differs from the factorized execution artifact.
         basis._shell_compiled = compiled
         return
-    graph = couplings.compile(basis._resolved["request"], cache_dir=cache_dir,
+    graph = source_plan.materialize(construction_backend=backend, cache_dir=cache_dir,
         graph_options={"target_L": 0, "parity": 1, "hidden_channels": 4,
                        "support_realization": "ordered_tags"})
     plan = graph["source_plan"]
@@ -299,7 +315,13 @@ def materialize_shell_basis(basis, *, catalogue=False):
 
 def bind_shell_runtime(basis, plan):
     """Bind compiler-owned execution maps without reconstructing source terms."""
+    # TODO: Reduce cold/reloaded shell setup and first-use latency through
+    # compatible immutable numerical bindings shared across Basis objects.
+    # Preserve source coordinates, derivatives and native execution dispatch.
     from .linear import FeatureLabel
+    from .atomistic.tagged_cauchy_carriers import _TaggedCauchyOccurrenceSource
+    if not hasattr(basis, "_shell_resolution_sha256"):
+        _resolve_shell_coordinates(basis)
     if len(plan["schedules"]) != 1:
         raise ValueError("Scalar moment energy must have one zero-tag source schedule.")
     inventory = plan["schedules"][0]["inventory"]
@@ -308,7 +330,7 @@ def bind_shell_runtime(basis, plan):
     if any(tuple(row["component_slice"]) != (i, i+1) for i, row in enumerate(inventory)):
         raise ValueError("Scalar moment execution has invalid component ordering")
     coordinate_channels = ({coordinate: record["request"]["channels"]
-        for record in basis.catalogue.counts()["selected_records"]
+        for record in basis.catalogue._coordinate_report()["selected_records"]
         for coordinate in record["request"]["selected_coordinates"]}
         if basis.source == "density" else {})
     labels = []
@@ -333,6 +355,14 @@ def bind_shell_runtime(basis, plan):
     if len(labels) != basis._resolved["multiplet_count"]:
         raise ArithmeticError("Scalar moment coefficient count differs from the independent plan.")
     device = basis._resolved["runtime"]["device"]
+    if basis.backend == "auto":
+        from ye3t.runtime.execution_plan import _prebuilt_extension, _NATIVE_EXECUTION_PLAN_ABI
+
+        extension = _prebuilt_extension()
+        available = (extension is not None
+                     and extension.core_abi_version() >= _NATIVE_EXECUTION_PLAN_ABI
+                     and (torch.device(device).type == "cpu" or extension.has_cuda()))
+        basis.backend = "native" if available else "torch"
     source = _TaggedCauchyOccurrenceSource(plan["schedules"], basis.elements, basis.cutoff,
         pair_cutoffs_A=basis._resolved.get("pair_cutoffs_A"),
         backend="reference" if basis.backend == "torch" else "native", dtype=torch.float64).to(device)
@@ -440,6 +470,9 @@ def _batched_shell_gradients(source, density, types, displacement, edges, deriva
 @torch.enable_grad()
 def shell_geometry(basis, atoms, derivatives=False, stress=False, coefficients=None):
     """Evaluate canonical site features and their total-energy design rows."""
+    # TODO: Profile full-GC pauses and neighbor/primitive allocation costs in
+    # repeated shell value and derivative calls. Preserve current GC behavior
+    # and the resulting values, forces and stress when optimizing this path.
     materialize_shell_basis(basis)
     if len(atoms) == 0 or set(atoms.get_chemical_symbols()) - set(basis.elements):
         raise ValueError("Scalar moment structures must be nonempty and use the configured species.")
@@ -681,7 +714,7 @@ def write_shell_model(model, path):
     execution["self_hash"] = _model_hash(execution)
     payload = {"schema": ("ye3t_methods_shell_linear_v2" if model.basis.source == "shell_density"
                           else "ye3t_methods_compiler_scalar_linear_v2"), "construction": construction,
-        "resolution_sha256": model.basis._resolution.sha256,
+        "resolution_sha256": model.basis._shell_resolution_sha256,
         "compiler_sha256": execution["self_hash"],
         "compiled_catalogue": execution,
         "coordinate_ids": [x.identity for x in model.labels],
@@ -736,7 +769,8 @@ def read_shell_model(payload):
     basis = Basis.from_config(construction["basis"],
         representation=YE3TRepresentation.from_config(construction["representation"]), runtime=construction["runtime"])
     _restore_saved_coefficient_request(basis, saved_request)
-    saved_resolution = basis.resolution.sha256
+    _resolve_shell_coordinates(basis)
+    saved_resolution = basis._shell_resolution_sha256
     # Verify the saved training/runtime identity before choosing portable CPU
     # inference. CUDA can be selected explicitly on the ASE calculator.
     if construction["runtime"].get("device", "cpu") != "cpu":
@@ -744,11 +778,11 @@ def read_shell_model(payload):
         basis = Basis.from_config(construction["basis"],
             representation=YE3TRepresentation.from_config(construction["representation"]), runtime=construction["runtime"])
         _restore_saved_coefficient_request(basis, saved_request)
+        _resolve_shell_coordinates(basis)
     if runtime_saved:
         if _bytes(execution["request"]) != _bytes(basis._resolved["request"]):
             raise ValueError("Scalar moment execution request differs from canonical construction.")
-        expected = {label["coordinate_id"]: label for record in basis.catalogue.counts()["selected_records"]
-                    for label in couplings.count(record["request"])["labels"]}
+        expected = {label["coordinate_id"]: label for label in basis.catalogue._union_plan().iter_labels()}
         inventory = [row for schedule in execution["source_plan"]["schedules"] for row in schedule["inventory"]]
         if (len(inventory) != len(expected) or
                 {row["label"]["coordinate_id"] for row in inventory} != set(expected) or
@@ -791,9 +825,8 @@ def _restore_saved_coefficient_request(basis, saved_request):
     request = couplings.tagged_cauchy_carriers_request(catalogue=catalogue, species=basis.elements)
     if _bytes(request) != _bytes(saved_request):
         raise ValueError("Saved scalar request differs from canonical construction.")
-    report = couplings.count(request)
     resolved = dict(basis._resolved, request=request)
     encoded = _bytes(resolved)
     basis._resolved = resolved
     basis._resolution = BasisResolution(encoded.decode(), hashlib.sha256(encoded).hexdigest())
-    basis._catalogue = CoupledFactorCataloguePreview(report)
+    basis._catalogue = CoupledFactorCataloguePreview(resolution=basis._resolution)

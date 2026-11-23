@@ -20,7 +20,7 @@ from ye3t_methods.atomistic import (
     YE3TModel,
     YE3TRepresentation,
 )
-from ye3t_methods.atomistic.ace.linear_ace import load_xyz_structures
+from ye3t_methods.ace.linear_ace import load_xyz_structures
 from ye3t_methods.atomistic.reference_potentials import (
     evaluate_lammps_zbl_reference,
     lammps_zbl_reference_config,
@@ -1070,7 +1070,7 @@ def main():
     _write_csv(output_directory / "learning_metrics.csv", metrics)
     _render_plots(output_directory, metrics, ridge_rows)
     ye3t_repository = _repository_for_module("ye3t")
-    ye3t_ace_repository = _repository_for_module("ye3t_ace")
+    ye3t_methods_repository = _repository_for_module("ye3t_methods")
     ye3t_lammps_repository = (
         args.ye3t_lammps_root.expanduser().resolve()
         if args.ye3t_lammps_root is not None
@@ -1094,7 +1094,7 @@ def main():
         "coefficient_cache_directory": str(coefficient_cache),
         "geometry_cache_directory": str(geometry_cache),
         "software_revisions": {
-            "ye3t-ace": _git_revision(ye3t_ace_repository),
+            "ye3t-methods": _git_revision(ye3t_methods_repository),
             "ye3t": _git_revision(ye3t_repository),
             "ye3t-lammps": _git_revision(ye3t_lammps_repository),
         },

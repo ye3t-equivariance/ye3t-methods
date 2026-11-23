@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from ye3t.cache import canonical_json_bytes
-from ye3t_methods.atomistic.ace.linear_ace import load_xyz_structures
+from ye3t_methods.ace.linear_ace import load_xyz_structures
 from ye3t_methods.atomistic.cache import (
     LINEAR_STATISTICS_CACHE_SCHEMA,
     load_linear_sufficient_statistics,

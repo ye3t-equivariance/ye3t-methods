@@ -3,7 +3,7 @@
 from pathlib import Path
 import time
 
-from ye3t_methods.atomistic.ace.notation import format_ace_basis, format_ace_sector
+from ye3t_methods.ace.notation import format_ace_basis, format_ace_sector
 from ye3t_methods.atomistic.ace_labeler import ExactACELabeler
 
 

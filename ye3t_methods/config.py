@@ -14,6 +14,7 @@ from ye3t.core.basis.validation import (
     count_canonical_leaf_labelings,
     iter_canonical_leaf_labelings,
 )
+from ye3t.couplings.construction_policy import CONSTRUCTION_BACKENDS
 
 
 def preset_config(kind, *, species, cutoff_A):
@@ -79,7 +80,8 @@ def preset_config(kind, *, species, cutoff_A):
                                "chemical": {"kind": "explicit"}},
             "tensor_product": product, "catalogue": catalogue,
         },
-        "runtime": {"evaluator": "auto", "neighbors": "ase", "device": "cpu",
+        "runtime": {"construction": {"backend": "auto"},
+                    "evaluator": "auto", "neighbors": "ase", "device": "cpu",
                     "dtype": "float64", "cache": {"mode": "auto"}},
         "model": {
             "kind": "linear",
@@ -303,13 +305,30 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
             rank: [0] for rank in raw["catalogue"].get("ranks", representation.ranks)}}
     if kind not in {"density", "tagged"}:
         raise ValueError(f"Unsupported tensor_product.kind {kind!r} in P1 config resolver.")
-    catalogue = raw["catalogue"]
+    from ye3t.couplings.catalogue_inputs import _channel_partition_catalogue
+
+    catalogue = _channel_partition_catalogue(raw["catalogue"])
     _keys(catalogue, {"ranks", "nmax_per_rank", "lmax_per_rank",
                       "source_block_partitions_by_rank", "angular_patterns_by_rank",
                       "selection", "chemical_patterns_by_rank", "explicit_labels",
-                      "generated_ranks"}, f"{name}.catalogue")
+                      "generated_ranks", "l_mean_max_per_rank", "role_block_partitions_by_rank"}, f"{name}.catalogue")
     ranks, lmax = _catalogue_limits(catalogue, representation, f"{name}.catalogue")
+    mean_limits = None
+    if "l_mean_max_per_rank" in catalogue:
+        from ye3t.couplings.catalogue_inputs import _angular_mean_limits
+
+        mean_limits = _angular_mean_limits(catalogue["l_mean_max_per_rank"], ranks)
     nmax = _rank_map(catalogue["nmax_per_rank"], ranks, f"{name}.nmax_per_rank", 1)
+    role_partitions = None
+    if "role_block_partitions_by_rank" in catalogue:
+        from ye3t.couplings.catalogue_inputs import _role_partition_limits
+
+        role_partitions = _role_partition_limits(catalogue["role_block_partitions_by_rank"], ranks)
+        if kind == "density" and any(pattern for patterns in role_partitions.values() for pattern in patterns):
+            raise ValueError("Ordinary density has no retained roles; use [[]] for background-only role blocks.")
+        if profile == "A" and any(size != 1 for patterns in role_partitions.values()
+                                   for pattern in patterns for size in pattern):
+            raise ValueError("distinct_occurrences uses singleton tags; retained role block sizes must be one.")
     explicit = None
     generated = tuple(catalogue.get("generated_ranks", ranks))
     if (any(type(rank) is not int for rank in generated) or
@@ -459,7 +478,8 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
             candidates = sum(count_canonical_leaf_labelings(
                 rank, active_content_ids[rank], range(lmax[rank] + 1),
                 multiplicity_partitions=(partition,),
-                eta_max=dict(representation.eta_max_per_rank or ()).get(rank))
+                eta_max=dict(representation.eta_max_per_rank or ()).get(rank),
+                l_mean_max=None if mean_limits is None else mean_limits[str(rank)])
                 for partition in partitions[rank])
             if candidates == 0:
                 raise ValueError(
@@ -470,6 +490,8 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
         **({"physical_source_kind": "density", "density_realization": "zero_retained_tags"}
            if density_zero_tags else {}),
         "nmax_per_rank": nmax, "lmax_per_rank": lmax,
+        **({"l_mean_max_per_rank": mean_limits} if mean_limits is not None else {}),
+        **({"role_block_partitions_by_rank": role_partitions} if role_partitions is not None else {}),
         **({"eta_max_per_rank": {rank: dict(representation.eta_max_per_rank)[rank] for rank in ranks}}
            if representation.eta_max_per_rank is not None else {}),
         "source_block_partitions_by_rank": {rank: [list(row) for row in partitions[rank]] for rank in ranks},
@@ -500,7 +522,8 @@ def _explicit_tagged_request(payload, component, center=None):
     catalogue = {key: component[key] for key in (
         "nmax_per_rank", "lmax_per_rank", "source_block_partitions_by_rank",
         "eta_max_per_rank", "source_profile", "angular_patterns_by_rank",
-        "chemical_patterns_by_rank", "generated_ranks") if key in component}
+        "chemical_patterns_by_rank", "generated_ranks", "l_mean_max_per_rank",
+        "role_block_partitions_by_rank") if key in component}
     catalogue.update(tag_counts_by_rank=component["tag_counts_per_rank"],
                      additional_source_contents_by_rank=additions,
                      max_features_per_rank="all", angular_basis_backend="exact_weight_space_v1")
@@ -514,10 +537,21 @@ def _explicit_tagged_request(payload, component, center=None):
             rank, component["active_compiler_content_ids_by_rank"][str(rank)],
             range(component["lmax_per_rank"][str(rank)] + 1),
             multiplicity_partitions=(partition,),
-            eta_max=component.get("eta_max_per_rank", {}).get(str(rank)))
+            eta_max=component.get("eta_max_per_rank", {}).get(str(rank)),
+            l_mean_max=component.get("l_mean_max_per_rank", {}).get(str(rank)))
             for partition in component["source_block_partitions_by_rank"][str(rank)]))
         if rank in component["generated_ranks"] else 1 for rank in component["ranks"]}
     return tagged_cauchy_image_request(catalogue=catalogue, species=payload["species"])
+
+
+def uses_compiler_scalar_config(config):
+    """Select the existing moment-source evaluator from the physical config."""
+    if not isinstance(config, Mapping):
+        return False
+    kind = config.get("tensor_product", {}).get("kind")
+    family = config.get("single_factors", {}).get("radial", {}).get("family")
+    return kind == "shell_density" or (
+        kind == "density" and family == "chebyshev_c2_origin_regular_v1")
 
 
 def resolve_basis_config(config, representation, runtime, *,
@@ -530,10 +564,9 @@ def resolve_basis_config(config, representation, runtime, *,
     Outputs: Frozen BasisResolution with source and capability records.
     Does not: Create descriptor labels, coupling coefficients, or evaluators.
     """
-    from .shell_linear import uses_compiler_scalar_config
     if uses_compiler_scalar_config(config):
         from .shell_linear import resolve_shell_basis
-        return resolve_shell_basis(config, representation, runtime)[0]
+        return resolve_shell_basis(config, representation, runtime)
     if not isinstance(representation, YE3TRepresentation):
         raise TypeError("representation must be ye3t.YE3TRepresentation.from_config(...).")
     if (isinstance(config, Mapping)
@@ -597,13 +630,26 @@ def resolve_basis_config(config, representation, runtime, *,
     if len(components) > 1 and any("explicit_contents" in row for row in components):
         raise NotImplementedError("Root-selected explicit labels currently use one scalar basis component; combined-component fitting needs its selected readout integration.")
 
-    _keys(runtime, {"evaluator", "neighbors", "cache", "dtype", "device"}, "runtime")
+    _keys(runtime, {"evaluator", "neighbors", "cache", "dtype", "device", "resource_limits",
+                    "construction"}, "runtime")
+    construction = runtime.get("construction", {})
+    _keys(construction, {"backend"}, "runtime.construction")
+    constructor_backend = construction.get("backend", "auto")
+    if not isinstance(constructor_backend, str) or constructor_backend not in CONSTRUCTION_BACKENDS:
+        raise ValueError("runtime.construction.backend must be auto, cpp, or python.")
     evaluator = runtime.get("evaluator", "auto")
     neighbors = runtime.get("neighbors", "auto")
     device = runtime.get("device", "cpu")
     dtype = runtime.get("dtype", "float64")
     cache = runtime.get("cache", {"mode": "auto"})
     _keys(cache, {"mode", "directory"}, "runtime.cache")
+    # Resource guards do not change the basis, so they stay out of its resolution identity.
+    resource_limits = runtime.get("resource_limits", {})
+    _keys(resource_limits, {"maximum_fixed_contents"}, "runtime.resource_limits")
+    if "maximum_fixed_contents" in resource_limits and (
+            type(resource_limits["maximum_fixed_contents"]) is not int
+            or resource_limits["maximum_fixed_contents"] < 1):
+        raise ValueError("runtime.resource_limits.maximum_fixed_contents must be a positive integer.")
     if cache.get("directory") is not None and not isinstance(cache["directory"], str):
         raise ValueError("runtime.cache.directory must be a path string or None.")
     if evaluator not in {"auto", "native_cpu", "torch", "reference"}:
@@ -700,7 +746,7 @@ def resolve_basis_config(config, representation, runtime, *,
         resolved_rep.group == "O3" and resolved_rep.L == 0 and
         resolved_rep.parity == "even" and resolved_rep.factorization == "cauchy" and
         device == "cpu" and
-        cache.get("mode", "auto") in {"auto", "off"}
+        cache.get("mode", "auto") in {"auto", "read_only", "refresh", "off"}
     )
     ordinary_pace_available = ordinary_pace_base and (
         (len(species) == 1 and
@@ -797,7 +843,9 @@ def resolve_basis_config(config, representation, runtime, *,
         "representation": resolved_rep.to_dict(),
         "components": components,
         "runtime": {"evaluator": evaluator, "neighbors": neighbors,
-                    "cache": {"mode": cache.get("mode", "auto")}, "dtype": dtype, "device": device},
+                    "cache": {"mode": cache.get("mode", "auto")}, "dtype": dtype, "device": device,
+                    **({"construction": {"backend": constructor_backend}}
+                       if "backend" in construction else {})},
         "warnings": warnings,
         "capability_report": capabilities,
     }
@@ -807,7 +855,7 @@ def resolve_basis_config(config, representation, runtime, *,
 
 
 def _resolve_ordered_phi_star_config(config, representation, runtime):
-    """Resolve the fixed first ordered Phi star against compiler-issued paths."""
+    """Resolve the fixed ordered Phi star by its compiler multiplicity range."""
 
     import torch
     from ye3t.couplings import plan
@@ -879,7 +927,9 @@ def _resolve_ordered_phi_star_config(config, representation, runtime):
     if (not isinstance(paths, (tuple, list)) or len(paths) != 1
             or paths[0] != {"young_kappa": ["(4)", "(4)"], "Lambda": [0, 2]}):
         raise ValueError("The first ordered Phi star selects only kappa=(4),(4), block L=(0,2).")
-    _keys(runtime, {"evaluator", "neighbors", "cache", "dtype", "device"}, "runtime")
+    _keys(runtime, {"evaluator", "neighbors", "cache", "dtype", "device",
+                    "construction", "resource_limits"}, "runtime")
+    _factor_construction_options(runtime)
     cache = runtime.get("cache", {"mode": "auto"})
     _keys(cache, {"mode"}, "runtime.cache")
     if (runtime.get("evaluator") != "torch" or runtime.get("dtype") != "float64"
@@ -894,15 +944,17 @@ def _resolve_ordered_phi_star_config(config, representation, runtime):
             "factor_action": "permute_explicit_phi_tensor_product_factors",
         },
     }
-    compiler_plan = plan(**request)
-    bindings = tuple(compiler_plan.validation_report["alpha_bindings"])
-    selected = tuple(row for row in bindings
-                     if row["block_partitions"] == ((4,), (4,))
-                     and row["block_Ls"] == (0, 2))
-    if (len(bindings) != 18 or len(selected) != 1
-            or len(tuple(row for row in bindings
-                         if row["block_partitions"] == ((4,), (4,)))) != 6):
+    structural = plan(request, work_policy="no_coefficients")
+    screen = structural.preflight_counts(kind="abstract")
+    families = structural.to_dict()["route_inventory"]["families"]
+    symmetric_families = tuple(row for row in families
+                               if row["block_partitions"] == ((4,), (4,)))
+    selected = [row for row in symmetric_families if row["block_Ls"] == (0, 2)]
+    full = screen["count"]
+    symmetric_count = sum(row["count"] for row in symmetric_families)
+    if full != 18 or symmetric_count != 6 or len(selected) != 1 or selected[0]["count"] != 1:
         raise ArithmeticError("The first ordered Phi source disagrees with the compiler route count.")
+    compiler_plan = plan(structural._report())
     real_to_complex = real_tesseral_to_complex_multiplet(
         torch.eye(5, dtype=torch.float64), 2,
     ).numpy()
@@ -920,16 +972,17 @@ def _resolve_ordered_phi_star_config(config, representation, runtime):
         "active_compiler_content_ids_by_rank": {8: [1, 2]},
         "single_factors": {"species": list(species), "radial": radial, "chemical": chemical},
         "compiler_request": request,
-        "selected_typed_alpha": int(selected[0]["alpha_index"]),
-        "full_multiplicity_count": len(bindings),
-        "selected_block_path_count": 6,
+        "selected_typed_alpha": int(selected[0]["offset"]),
+        "full_multiplicity_count": full,
+        "selected_block_path_count": symmetric_count,
         "compiler_plan_hash": compiler_plan.convention_hash,
         "output_convention": output_convention,
     }
     payload = {
         "schema": "ye3t_basis_resolution_v1", "species": list(species),
         "components": [component], "representation": rep_payload,
-        "runtime": dict(runtime), "warnings": [],
+        "runtime": {key: value for key, value in runtime.items() if key != "resource_limits"},
+        "warnings": [],
         "capability_report": {
             "basis_create_available": True, "basis_create_reason": "ordered_cluster_only",
             "component_count_status": {"main": "exact_selected_phi_route"},
@@ -1059,7 +1112,7 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
         raise ValueError("Scalar tagged Torch/reference fitting supports auto or ase neighbors; use native_cpu for matscipy.")
     fit = model["fit"]
     _keys(fit, {"solver", "alpha", "solver_options", "weights", "objective", "cross_validation",
-                "coefficient_penalty", "normalization_weights"}, "model.fit")
+                "coefficient_penalty", "normalization_weights", "weight_keys"}, "model.fit")
     objective = fit.get("objective", "source_default")
     if objective not in {"source_default", "physical_mse"}:
         raise ValueError("model.fit.objective must be source_default or physical_mse.")
@@ -1158,6 +1211,19 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
             any(row_weights[name] and targets.get(name) is None
                 for name in ("forces", "stress"))):
         raise ValueError("Configured row weights must be finite, nonnegative, and have targets.")
+    weight_keys = None
+    if "weight_keys" in fit:
+        # Per-structure factors from atoms.info multiply the global weights.
+        if objective != "physical_mse":
+            raise ValueError("model.fit.weight_keys requires physical_mse fitting.")
+        weight_keys = fit["weight_keys"]
+        _keys(weight_keys, {"energy", "forces", "stress"}, "model.fit.weight_keys")
+        if (not weight_keys or
+                any(not isinstance(value, str) or not value for value in weight_keys.values())):
+            raise ValueError("model.fit.weight_keys values must name atoms.info fields.")
+        if any(not row_weights[name] for name in weight_keys):
+            raise ValueError("model.fit.weight_keys needs a positive global weight for each named target.")
+        weight_keys = {name: weight_keys[name] for name in sorted(weight_keys)}
     normalization_weights = None
     if "normalization_weights" in fit:
         if coefficient_penalty != "training_normalized" or objective != "physical_mse":
@@ -1198,6 +1264,7 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
                           **({"coefficient_penalty": coefficient_penalty} if "coefficient_penalty" in fit else {}),
                           **({"normalization_weights": normalization_weights} if normalization_weights is not None else {}),
                           **({"cross_validation": cross_validation} if cross_validation is not None else {}),
+                          **({"weight_keys": weight_keys} if weight_keys is not None else {}),
                           "solver_options": portable_options,
                           "weights": row_weights},
                   "reference_energy": {"per_species_E0_eV": offsets,
@@ -1222,6 +1289,7 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
             "energy_weight": row_weights["energy"],
             "force_weight": row_weights["forces"],
             "stress_weight": row_weights["stress"],
+            "weight_keys": weight_keys,
             "energy_key": targets["energy"],
             "force_key": targets.get("forces") or "forces",
             "stress_key": targets.get("stress") or "stress",
@@ -1230,44 +1298,136 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
             "resolved_fit_config_sha256": resolved_fit_hash}
 
 
+def _factor_construction_options(runtime):
+    construction = runtime.get("construction", {})
+    _keys(construction, {"backend"}, "runtime.construction")
+    backend = construction.get("backend", "auto")
+    if not isinstance(backend, str) or backend not in CONSTRUCTION_BACKENDS:
+        raise ValueError("runtime.construction.backend must be auto, cpp, or python.")
+    limits = runtime.get("resource_limits", {})
+    _keys(limits, {"maximum_fixed_contents"}, "runtime.resource_limits")
+    limit = limits.get("maximum_fixed_contents", 4096)
+    if type(limit) is not int or limit < 1:
+        raise ValueError("runtime.resource_limits.maximum_fixed_contents must be a positive integer.")
+    return backend, limit
+
+
 class CoupledFactorCataloguePreview:
-    """Exact count preview for one externally supplied factor content."""
+    """Preview an external factor content or a normalized scalar source."""
 
-    def __init__(self, report):
-        self._report = deepcopy(report)
+    def __init__(self, *, resolution=None, _structural_plan=None, _maximum_fixed_contents=4096):
+        self._report = None
+        self._payload = resolution.to_dict() if resolution is not None else None
+        self._plan = None
+        self._union = _structural_plan
+        self._maximum_fixed_contents = _maximum_fixed_contents
 
-    def counts(self, *, maximum_fixed_contents=4096):
-        if int(maximum_fixed_contents) < 1:
+    def _union_plan(self):
+        from ye3t.couplings import plan
+
+        if self._union is None:
+            self._union = plan(self._payload["request"], work_policy="no_coefficients")
+        return self._union
+
+    def plan(self):
+        from ye3t.couplings import plan
+
+        centers = self._payload.get("center_requests") if self._payload is not None else None
+        if not centers:
+            return self._union_plan()
+        if self._plan is None:
+            name = self._payload["source"]
+            self._plan = plan({"family": "construction_catalogue", "species": self._payload["species"],
+                "components": ({"name": name, "kind": name, "groups": tuple(
+                    {"request": centers[center], "center": center}
+                    for center in self._payload["species"])},)}, work_policy="no_coefficients")
+        return self._plan
+
+    def counts(self, *, maximum_fixed_contents=None):
+        limit = (self._payload["runtime"].get("resource_limits", {}).get("maximum_fixed_contents", 4096)
+                 if self._payload is not None else self._maximum_fixed_contents)
+        if maximum_fixed_contents is not None:
+            limit = int(maximum_fixed_contents)
+        if limit < 1:
             raise ValueError("maximum_fixed_contents must be positive.")
-        return deepcopy(self._report)
+        if self._payload is None:
+            return self.plan().preflight_counts(kind="abstract", limits={"maximum_fixed_contents": limit})
+        return self.plan().preflight_counts(limits={"maximum_fixed_contents": limit})
 
-    def intermediates(self, *, center=None):
+    def _coordinate_report(self):
+        """Resolve the union and root selections for explicit coordinate consumers."""
+        if self._report is None:
+            report = self._union_plan()._report()
+            report = {**report, "component_name": self._payload["source"]}
+            if "center_requests" in self._payload:
+                coordinates = {center: [] for center in self._payload["species"]}
+                for row in self.plan().iter_labels():
+                    coordinates[row["center"]].append(row["label"]["coordinate_id"])
+                report["center_coordinates"] = coordinates
+            self._report = report
+        return self._report
+
+    def intermediates(self, *, center=None, kind="abstract"):
         """Return complete compiler labels for the selected scalar sources."""
-        from ye3t.couplings import count
-        report = self._report
-        selected = None
-        if center is not None:
-            if center not in report.get("request", {}).get("species", ()):
-                raise ValueError("center must be a configured species name.")
-            selected = report.get("center_coordinates", {}).get(center)
-        labels = [label for record in report.get("selected_records", ())
-                  for label in count(record["request"])["labels"]
-                  if selected is None or label["coordinate_id"] in selected]
-        return {report.get("component_name", "main"): {
-            "labels": deepcopy(labels), "coefficient_materialization_performed": False,
-            "provenance": "ye3t.couplings.count"}}
+        if self._payload is None:
+            if center is not None:
+                raise ValueError("Supplied factor catalogues do not select a center.")
+            return {"main": {"labels": deepcopy(list(self.plan().iter_labels(kind=kind))),
+                             "label_scope": kind,
+                             "coefficient_materialization_performed": False,
+                             "provenance": "ye3t.couplings.plan.iter_labels"}}
+        if center is not None and center not in self._payload["species"]:
+            raise ValueError("center must be a configured species name.")
+        if self._payload.get("center_requests"):
+            labels = [row["label"] for row in self.plan().iter_labels(kind=kind, center=center)]
+        else:
+            labels = list(self.plan().iter_labels(kind=kind))
+        return {self._payload["source"]: {
+            "labels": deepcopy(labels), "label_scope": kind,
+            "coefficient_materialization_performed": False,
+            "provenance": "ye3t.couplings.plan.iter_labels"}}
 
     def repeated_content_summary(self):
-        request = self._report["request"]
+        if self._payload is None:
+            request = self.plan().to_dict()["request"]
+            return {"coefficient_materialization_performed": False,
+                    "content_source": "ye3t.couplings.plan",
+                    "block_sizes": tuple(request["block_sizes"]),
+                    "channels": request["channels"]}
+        report = self._coordinate_report()
+        request = report["request"]
         if "catalogue" in request:
             return {"coefficient_materialization_performed": False,
                     "content_source": "ye3t.couplings.count",
-                    "rank_inventory": deepcopy(self._report["rank_inventory"]),
-                    "selected_records": deepcopy(self._report["selected_records"])}
+                    "rank_inventory": deepcopy(report["rank_inventory"]),
+                    "selected_records": deepcopy(report["selected_records"])}
         return {"coefficient_materialization_performed": False,
                 "content_source": "ye3t.couplings.count",
                 "block_sizes": tuple(request["block_sizes"]),
                 "channels": deepcopy(request["channels"])}
+
+
+def _tagged_carrier_catalogue_config(component, representation, record_cap):
+    """Keep retained-multiplet preview and materialization on the same inputs."""
+    ranks = component["ranks"]
+    return {
+        "ranks": ranks,
+        "nmax_per_rank": component["nmax_per_rank"],
+        "lmax_per_rank": component["lmax_per_rank"],
+        "source_block_partitions_by_rank": component["source_block_partitions_by_rank"],
+        **({"l_mean_max_per_rank": component["l_mean_max_per_rank"]}
+           if "l_mean_max_per_rank" in component else {}),
+        **({"role_block_partitions_by_rank": component["role_block_partitions_by_rank"]}
+           if "role_block_partitions_by_rank" in component else {}),
+        **({"tag_counts": component["tag_counts_per_rank"][str(ranks[0])]}
+           if len(ranks) == 1 else
+           {"tag_counts_by_rank": component["tag_counts_per_rank"]}),
+        "input_Lmax": representation["parent"]["L"],
+        "max_records_per_rank": record_cap,
+        **{name: {str(rank): values[str(rank)] for rank in ranks}
+           for name, values in representation["uncoupled_factor_inputs"].items()
+           if name in {"eta_max_per_rank", "retained_max_per_rank"}},
+    }
 
 
 class CataloguePreview:
@@ -1281,8 +1441,42 @@ class CataloguePreview:
     previews remain coefficient-free; exact counts report source-coefficient work.
     """
 
-    def __init__(self, resolution):
+    def __init__(self, resolution, *, maximum_fixed_contents=4096):
         self._resolution = resolution
+        self._maximum_fixed_contents = int(maximum_fixed_contents)
+        self._plans = {}
+        self._bound_plan = None
+
+    def plan(self, *, maximum_fixed_contents=None):
+        """Prepare one reusable compiler plan without coefficients or labels."""
+        from ye3t.couplings import plan
+        from .catalogue_planning import _catalogue_plan_request
+
+        limit = self._maximum_fixed_contents if maximum_fixed_contents is None else int(maximum_fixed_contents)
+        if limit < 1:
+            raise ValueError("maximum_fixed_contents must be positive.")
+        if self._bound_plan is not None:
+            return self._bound_plan
+        if limit not in self._plans:
+            self._plans[limit] = plan(_catalogue_plan_request(
+                self._resolution, maximum_fixed_contents=limit), work_policy="no_coefficients")
+        return self._plans[limit]
+
+    def _bind_stored_request(self, request, *, selected_by_rank):
+        """Keep a verified historical model's actual coordinates in previews."""
+        from ye3t.couplings import plan
+
+        envelope = self.plan().to_dict()["request"]
+        component, = envelope["components"]
+        group, = component["groups"]
+        if group["center"] is not None:
+            raise ValueError("Stored source binding requires a shared root layout.")
+        group["request"] = deepcopy(request)
+        bound = plan(envelope, work_policy="no_coefficients")
+        bound._bind_stored_inventory(request, dict(selected_by_rank),
+            target_L=self._resolution.to_dict()["representation"]["parent"]["L"])
+        self._plans = {self._maximum_fixed_contents: bound}
+        self._bound_plan = bound
 
     def repeated_content_summary(self):
         """Report candidate complete (eta,l) repetitions before parity filtering."""
@@ -1306,6 +1500,7 @@ class CataloguePreview:
                         rank, component["active_compiler_content_ids_by_rank"][str(rank)], range(lmax + 1),
                         multiplicity_partitions=(partition,),
                         eta_max=component.get("eta_max_per_rank", {}).get(str(rank)),
+                        l_mean_max=component.get("l_mean_max_per_rank", {}).get(str(rank)),
                     )
                     rows.append({"rank": rank, "partition": partition,
                                  "candidate_fixed_contents_before_parity": int(candidates)})
@@ -1321,206 +1516,93 @@ class CataloguePreview:
                 "component_capability_status": payload["capability_report"]["component_count_status"],
                 "by_component": summary}
 
-    def counts(self, *, maximum_fixed_contents=4096):
-        """Query compiler inventories and report any exact source-image work."""
-        from ye3t.couplings import count, tagged_cauchy_carriers_request, tagged_cauchy_image_request
+    def counts(self, *, maximum_fixed_contents=None):
+        """Screen independent inventories without constructing labels or maps.
 
-        payload = self._resolution.to_dict()
-        preflight = self.repeated_content_summary()
-        selected = sum(row["candidate_fixed_contents_before_parity"] for rows in preflight["by_component"].values() for row in rows)
-        if selected > int(maximum_fixed_contents):
-            raise MemoryError(
-                f"Catalogue has {selected} candidate fixed contents before parity filtering; "
-                f"maximum_fixed_contents={maximum_fixed_contents}."
-            )
-        results = {}
-        for component in payload["components"]:
-            status = payload["capability_report"]["component_count_status"][component["name"]]
-            if "explicit_contents" in component:
-                reports = {center: count(_explicit_tagged_request(payload, component, center))
-                           for center in payload["species"]}
-                counts = {center: report.exact_image_dimension for center, report in reports.items()}
-                results[component["name"]] = {
-                    "status": "exact_root_selected_pooled_inventory",
-                    "by_center": counts,
-                    "all_centers": sum(counts.values()),
-                    "by_rank_by_center": {center: report.resource_report["independent_inventory"]["count_by_rank"]
-                                          for center, report in reports.items()},
-                    "independent_inventory_by_center": {
-                        center: report.resource_report["independent_inventory"] for center, report in reports.items()},
-                    "coefficient_materialization_performed": any(
-                        report.resource_report["coefficient_materialization_performed"] for report in reports.values()),
-                    "provenance": "ye3t.couplings.count"}
-                continue
-            if status == "exact_selected_phi_route":
-                report = count(**component["compiler_request"])
-                full = int(report.counts_by_target[2])
-                if full != int(component["full_multiplicity_count"]):
-                    raise ArithmeticError("Ordered Phi compiler count changed after resolution.")
-                results[component["name"]] = {
-                    "status": status, "full_sector_multiplicity": full,
-                    "selected_block_path_count": int(component["selected_block_path_count"]),
-                    "selected_path_count": 1,
-                    "selected_full_alpha": int(component["selected_typed_alpha"]),
-                    "provenance": "ye3t.couplings.count",
-                }
-                continue
-            if status == "tagged_carrier_raw_opportunities_available":
-                record_cap = max(sum(
-                    row["candidate_fixed_contents_before_parity"]
-                    for row in preflight["by_component"][component["name"]]
-                    if row["rank"] == rank) for rank in component["ranks"])
-                request = tagged_cauchy_carriers_request(catalogue={
-                    "ranks": component["ranks"],
-                    "nmax_per_rank": component["nmax_per_rank"],
-                    "lmax_per_rank": component["lmax_per_rank"],
-                    "source_block_partitions_by_rank": component["source_block_partitions_by_rank"],
-                    **({"tag_counts": component["tag_counts_per_rank"][str(
-                        component["ranks"][0])]} if len(component["ranks"]) == 1 else
-                       {"tag_counts_by_rank": component["tag_counts_per_rank"]}),
-                    "input_Lmax": payload["representation"]["parent"]["L"],
-                    "max_records_per_rank": record_cap,
-                    **{name: {str(rank): values[str(rank)] for rank in component["ranks"]}
-                       for name, values in payload["representation"]["uncoupled_factor_inputs"].items()
-                       if name in {"eta_max_per_rank", "retained_max_per_rank"}},
-                }, species=payload["species"])
-                report = count(request)
-                target_L = payload["representation"]["parent"]["L"]
-                parity = 1 if payload["representation"]["parent"]["parity"] == "even" else -1
-                raw_by_rank = {rank: 0 for rank in component["ranks"]}
-                for candidate in report["candidate_records"]:
-                    fixed = count(candidate["request"])
-                    raw_by_rank[candidate["rank"]] += sum(
-                        label["target_L"] == target_L and label["target_parity"] == parity
-                        for label in fixed["labels"])
-                results[component["name"]] = {
-                    "status": "raw_carrier_opportunities_deferred_to_exact_physical_image",
-                    "candidate_records_by_rank": {
-                        row["rank"]: row["selected_candidate_records"]
-                        for row in report["rank_inventory"]},
-                    "raw_opportunities_by_rank": raw_by_rank,
-                    "raw_opportunity_count": sum(raw_by_rank.values()),
-                    "physical_image_upper_bound": sum(raw_by_rank.values()),
-                    "exact_image_count": None,
-                    "provenance": "ye3t.couplings.count",
-                }
-                continue
-            if status == "tagged_raw_upper_bound_available":
-                component_catalogue = {
-                    "max_features_per_rank": "all",
-                    "angular_basis_backend": "exact_weight_space_v1",
-                    **({"source_profile": component["source_profile"]} if "source_profile" in component else {}),
-                    "nmax_per_rank": component["nmax_per_rank"],
-                    "lmax_per_rank": component["lmax_per_rank"],
-                    "source_block_partitions_by_rank": component["source_block_partitions_by_rank"],
-                    "tag_counts_by_rank": component["tag_counts_per_rank"],
-                    **{name: {str(rank): values[str(rank)] for rank in component["ranks"]}
-                       for name, values in payload["representation"]["uncoupled_factor_inputs"].items()
-                       if name in {"eta_max_per_rank", "retained_max_per_rank"}},
-                    **({"angular_patterns_by_rank": component["angular_patterns_by_rank"]}
-                       if "angular_patterns_by_rank" in component else {}),
-                    **({"chemical_patterns_by_rank": component["chemical_patterns_by_rank"]}
-                       if "chemical_patterns_by_rank" in component else {}),
-                    "max_records_per_rank": {
-                        rank: sum(row["candidate_fixed_contents_before_parity"]
-                                  for row in preflight["by_component"][component["name"]]
-                                  if row["rank"] == rank)
-                        for rank in component["ranks"]
-                    },
-                }
-                request = tagged_cauchy_image_request(
-                    catalogue={**component_catalogue,
-                        **({"intermediate_selection": payload["representation"]["intermediates"]}
-                           if payload["representation"]["intermediates"] != {
-                               "young_kappa": "all_valid", "block_rotation": {"policy": "all_valid"}}
-                           else {})}, species=payload["species"]
-                )
-                report = count(request)
-                raw_by_rank = {}
-                for label in report.labels:
-                    rank = int(label["tensor_order"])
-                    raw_by_rank[rank] = raw_by_rank.get(rank, 0) + 1
-                results[component["name"]] = {
-                    "status": ("exact_independent_pooled_inventory" if report.exact_image_dimension is not None
-                               else "raw_upper_bound_deferred_to_compile"),
-                    "raw_opportunities_by_rank": raw_by_rank,
-                    "raw_opportunity_count": int(report.raw_label_count),
-                    "physical_image_upper_bound": int(report.image_dimension_upper_bound),
-                    "exact_image_count": report.exact_image_dimension,
-                    "coefficient_materialization_performed": report.resource_report["coefficient_materialization_performed"],
-                    **({"per_center": int(report.exact_image_dimension),
-                        "independent_inventory": report.resource_report["independent_inventory"]}
-                       if report.exact_image_dimension is not None else {}),
-                    "provenance": report.provenance["api"],
-                }
-                continue
-            if component["kind"] != "density" or payload["capability_report"]["component_count_status"][component["name"]] != "exact_density_fixed_content":
-                results[component["name"]] = {"status": status,
-                                               "count": None}
-                continue
-            per_rank = {}
-            for rank in component["ranks"]:
-                lmax = component["lmax_per_rank"][str(rank)]
-                total = 0
-                partitions = component["source_block_partitions_by_rank"][str(rank)]
-                for content, angular in iter_canonical_leaf_labelings(
-                    rank, component["active_compiler_content_ids_by_rank"][str(rank)], range(lmax + 1),
-                    multiplicity_partitions=partitions,
-                    eta_max=component.get("eta_max_per_rank", {}).get(str(rank)),
-                ):
-                    if payload["representation"]["group"] == "O3":
-                        requested = payload["representation"]["parent"]["parity"]
-                        natural = "odd" if sum(angular) % 2 else "even"
-                        if natural != requested:
-                            continue
-                    report = count({
-                        "content": content,
-                        "target_rotation": {
-                            "L_R": payload["representation"]["parent"]["L"],
-                            "parity": payload["representation"]["parent"]["parity"],
-                            "group": payload["representation"]["group"],
-                        },
-                        "target_permutation": "young:" + str(rank),
-                        "carrier": "ACE_density",
-                        "metadata": {"input_Ls": angular},
-                    }, input_Ls=angular)
-                    total += int(report.counts_by_target[payload["representation"]["parent"]["L"]])
-                if total == 0:
-                    raise ValueError(f"{component['name']} rank {rank} has no symmetry-compatible compiler labels.")
-                per_rank[rank] = total
-            results[component["name"]] = {
-                "status": "exact_fixed_content_compiler_count",
-                "by_rank_per_center": per_rank,
-                "per_center": sum(per_rank.values()),
-                "all_centers": len(payload["species"]) * sum(per_rank.values()),
-            }
-        return {"coefficient_materialization_performed": any(
-                    item.get("coefficient_materialization_performed", False) for item in results.values()),
-                "label_source": "ye3t.couplings.count",
-                "by_component": results,
-                "exact_total_per_center": sum(item["per_center"] for item in results.values())
-                if all("per_center" in item for item in results.values()) else None}
-
-    def intermediates(self, *, center=None, component=None):
-        """Inspect compiler-admissible coordinates for explicit/generated inputs.
-
-        Physical independence is returned alongside the candidate coupling
-        labels. The report states whether exact source preparation was needed.
+        Unresolved physical images remain explicit. Use
+        ``catalogue.plan().resolve_physical_image()`` to request that work.
         """
-        from ye3t.couplings import count
+        limit = self._maximum_fixed_contents if maximum_fixed_contents is None else int(maximum_fixed_contents)
+        screen = self.plan(maximum_fixed_contents=limit).preflight_counts(
+            limits={"maximum_fixed_contents": limit})
+        components = {}
+        for name, record in screen.get("by_component", {}).items():
+            groups = record["groups"]
+            exact = all(group.get("physical_count_proved", False) for group in groups)
+            shared = len(groups) == 1 and groups[0]["center"] is None
+            row = groups[0] if shared else {}
+            source_status = self._resolution.capability_report["component_count_status"][name]
+            if source_status.startswith("unsupported_"):
+                status = source_status
+            elif source_status == "exact_selected_phi_route":
+                status = source_status
+            elif source_status == "exact_density_fixed_content" and exact:
+                status = "exact_fixed_content_compiler_count"
+            elif "selected_target" in row and exact:
+                status = "exact_independent_retained_inventory"
+            else:
+                status = "exact_independent_pooled_inventory" if exact else "raw_upper_bound_deferred_to_compile"
+            item = {**record, "status": status,
+                    "coefficient_materialization_performed": False,
+                    "label_allocations": 0, "provenance": "ye3t.couplings.plan.preflight_counts",
+                    "exact_image_count": record.get("per_center") if exact else None,
+                    "reason": row.get("reason") if not exact else None}
+            if source_status == "exact_selected_phi_route":
+                component = next(component for component in self._resolution.to_dict()["components"]
+                                 if component["name"] == name)
+                item.update(full_sector_multiplicity=row["available_multiplet_count"],
+                            selected_block_path_count=component["selected_block_path_count"],
+                            selected_path_count=row["multiplet_count"],
+                            selected_full_alpha=component["selected_typed_alpha"])
+            if shared and "count_by_rank" in row:
+                if source_status == "exact_density_fixed_content" and any(value == 0 for value in row["count_by_rank"].values()):
+                    raise ValueError(f"{name} has a rank with no symmetry-compatible compiler labels.")
+                item["by_rank_per_center"] = row["count_by_rank"]
+                item["independent_inventory"] = {"count_by_rank": row["count_by_rank"],
+                    "rule": row.get("independent_inventory_rule", row.get("proof")),
+                    "coefficient_materialization_performed": False}
+                if "source_profile" in row:
+                    item["independent_inventory"]["source_profile"] = row["source_profile"]
+            raw_by_rank = row.get("raw_counts_by_rank", row.get("count_by_rank") if "selected_target" in row else None)
+            if raw_by_rank is not None:
+                item["raw_opportunities_by_rank"] = raw_by_rank
+                item["raw_opportunity_count"] = row.get("raw_multiplet_count", row.get("multiplet_count"))
+                item["physical_image_upper_bound"] = item["raw_opportunity_count"]
+            item["count"] = item.get("per_center") if exact else None
+            if not shared:
+                item["by_rank_by_center"] = {group["center"]: group.get("count_by_rank") for group in groups}
+            if record.get("per_center") is None:
+                item.pop("per_center", None)
+            components[name] = item
+        total = (sum(item["per_center"] for item in components.values())
+                 if screen["status"] == "exact" and components
+                 and all("per_center" in item for item in components.values()) else None)
+        return {"coefficient_materialization_performed": False, "label_allocations": 0,
+                "label_source": "ye3t.couplings.plan.preflight_counts",
+                "by_component": components, "exact_total_per_center": total,
+                "screening": screen}
+
+
+    def intermediates(self, *, center=None, component=None, kind="abstract"):
+        """Inspect candidate paths or qualified independent physical coordinates.
+
+        Abstract inspection prepares labels without source-image construction.
+        Independent physical inspection uses the same plan's accepted selection;
+        unresolved images require an explicit resolve_physical_image() call.
+        """
         payload = self._resolution.to_dict()
         if center is not None and center not in payload["species"]:
             raise ValueError("center must be a configured species name.")
         components = [row for row in payload["components"] if component is None or row["name"] == component]
         if not components:
             raise ValueError("Unknown basis component.")
-        if any("explicit_contents" not in row for row in components):
-            raise ValueError("Intermediate inspection uses catalogue.explicit_labels with optional generated_ranks.")
-        result = {}
-        for row in components:
-            report = count(_explicit_tagged_request(payload, row, center))
-            result[row["name"]] = {"labels": report.labels,
-                "independent_inventory": report.resource_report["independent_inventory"],
-                "coefficient_materialization_performed": report.resource_report["coefficient_materialization_performed"],
-                "provenance": report.provenance}
+        inventory = self.counts()["by_component"]
+        result = {row["name"]: {"labels": [],
+            "independent_inventory": deepcopy(inventory[row["name"]]),
+            "label_scope": kind, "coefficient_materialization_performed": False,
+            "provenance": "ye3t.couplings.plan.iter_labels"} for row in components}
+        for row in self.plan().iter_labels(kind=kind, component=component, center=center):
+            label = row["label"]
+            result[row["component"]]["labels"].append(
+                label.to_dict() if hasattr(label, "to_dict") else deepcopy(label))
         return result

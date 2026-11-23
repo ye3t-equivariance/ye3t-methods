@@ -12,7 +12,7 @@ from ye3t import YE3TRepresentation
 from ye3t_methods import Basis
 
 
-config = {
+cfg_ye3t = config = {
     'metadata': {
         'schema': 'ye3t_config_v1',
         'name': 'ni_ase_descriptors',
@@ -63,6 +63,7 @@ config = {
         },
     },
     'runtime': {
+        'construction': {'backend': 'auto'},  # Or 'cpp' / 'python'; separate from evaluation.
         'evaluator': 'torch',
         'neighbors': 'ase',
         'cache': {'mode': 'auto'},
@@ -82,6 +83,8 @@ representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(
     config["basis"], representation=representation, runtime=config["runtime"],
 )
+planned = basis.catalogue.plan().preflight_counts()
+print("catalogue status / count / bound", planned["status"], planned["count"], planned["upper_bound"])
 descriptors = basis.create(atoms)
 print("descriptor shape", descriptors.shape)
 print("parent L", basis.labels[0].as_dict()["L"])

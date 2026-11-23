@@ -18,7 +18,7 @@ from ase.calculators.calculator import Calculator, all_changes
 
 from ye3t_methods.atomistic import YE3TDescriptors, YE3TModel, YE3TRepresentation
 from ye3t_methods.atomistic.cache import default_linear_cache_directory
-from ye3t_methods.atomistic.ace.linear_ace import (
+from ye3t_methods.ace.linear_ace import (
     LinearACEScalarCalculator,
     LinearACEScalarModelBundle,
     _linear_ace_geometry_row,
@@ -40,8 +40,9 @@ from ye3t_methods.atomistic.cluster_phi import (
 from ye3t_methods.atomistic.linear_statistics import solve_ridge_statistics
 from ye3t_methods.atomistic.tagged_cauchy_image_fit import tagged_cauchy_image_geometry_row
 from ye3t_methods.atomistic.equivariant_calc.site_basis_serialization import serialize_site_basis_config
-from .config import (BasisResolution, CataloguePreview,
-                     CoupledFactorCataloguePreview, resolve_basis_config,
+from .config import (BasisResolution, CataloguePreview, CoupledFactorCataloguePreview,
+                     _factor_construction_options, resolve_basis_config,
+                     _tagged_carrier_catalogue_config,
                      resolve_linear_fit_config)
 
 
@@ -1138,8 +1139,14 @@ class Basis:
                 kappa_policy=config["tensor_product"].get("role_kappa_policy", "all"),
                 carrier="ordered_role",
             )
-            report = couplings.count(request)
-            if report["multiplet_count"] == 0:
+            constructor, limit = _factor_construction_options(runtime)
+            structural = couplings.plan(request, work_policy="no_coefficients")
+            catalogue = CoupledFactorCataloguePreview(
+                _structural_plan=structural, _maximum_fixed_contents=limit)
+            report = catalogue.counts()
+            if report["count"] is None:
+                raise ValueError(f"Ordered role count unavailable: {report['reason']}.")
+            if report["count"] == 0:
                 raise ValueError("The requested Young and rotation sector has no coupled factors.")
             execution_plan = None
             if isinstance(compiled_plan, YE3TExecutionPlan) or (
@@ -1164,7 +1171,8 @@ class Basis:
             basis.backend = "factorized_torch"
             basis._descriptor = None
             basis._factor_request = request
-            basis._factor_report = report
+            basis._factor_counts = report
+            basis._factor_constructor = constructor
             basis._compiled_factor_plan = compiled_plan
             basis._execution_plan = execution_plan
             basis._factor_runtime = None
@@ -1172,7 +1180,9 @@ class Basis:
             basis._factor_magnetic_basis = runtime.get("magnetic_basis", "complex_condon_shortley")
             resolution_payload = {
                 "source": basis.source, "representation": representation.to_dict(),
-                "request": request, "runtime": deepcopy(runtime),
+                "request": request,
+                "runtime": {key: deepcopy(value) for key, value in runtime.items()
+                            if key != "resource_limits"},
                 "component_count": report["component_count"],
                 "components": ({"name": "coupled_factors",
                                 "kind": "ordered_role_cauchy"},),
@@ -1188,14 +1198,9 @@ class Basis:
             basis._resolution = BasisResolution(
                 encoded, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
             )
-            basis._catalogue = CoupledFactorCataloguePreview(report)
+            basis._catalogue = catalogue
             basis._resolved = basis._resolution.to_dict()
-            basis._labels = tuple(FeatureLabel(index, basis.source,
-                f"compiler_a:{index}", {"N": representation.ranks[0],
-                    "L": representation.L, "parent_partition": parent,
-                    "parity": request["target"]["o3_parity"],
-                    "compiler_label": label})
-                for index, label in enumerate(report["labels"]))
+            basis._labels = ()
             return basis
         if compiled_plan is not None:
             if compiled_cauchy_artifact is not None:
@@ -1216,7 +1221,8 @@ class Basis:
         basis._descriptor = None
         basis._labels = ()
         basis._resolution = resolution
-        basis._catalogue = CataloguePreview(resolution)
+        basis._catalogue = CataloguePreview(resolution, maximum_fixed_contents=dict(runtime or {}).get(
+            "resource_limits", {}).get("maximum_fixed_contents", 4096))
         basis._resolved = payload
         if compiled_cauchy_artifact is not None and (
             len(payload["components"]) != 1
@@ -1228,29 +1234,7 @@ class Basis:
                                "representation": representation.to_dict(),
                                "runtime": deepcopy(runtime)}
         if ordered_phi:
-            from ye3t.couplings import plan as coupling_plan
-
-            component = payload["components"][0]
-            basis._phi_plan = coupling_plan(
-                **component["compiler_request"],
-                metadata={"selected_typed_alpha": component["selected_typed_alpha"]},
-            )
-            labels = basis._phi_plan.report.labels_for_target(2)
-            alpha = component["selected_typed_alpha"]
-            compiler_label = labels[alpha]
-            if (compiler_label.multiplicity_index != alpha
-                    or compiler_label.partition != (4, 4)
-                    or compiler_label.L_R != 2):
-                raise ArithmeticError("Ordered Phi compiler label disagrees with selected route.")
-            binding = basis._phi_plan.validation_report["alpha_bindings"][alpha]
-            basis._labels = (FeatureLabel(0, "explicit_phi", f"compiler_alpha:{alpha}", {
-                "N": 8, "L": 2, "parent_partition": [4, 4],
-                "selected_full_alpha": alpha,
-                "compiler_label": compiler_label.to_dict(),
-                "alpha_binding": binding,
-                "compiler_plan_hash": basis._phi_plan.convention_hash,
-                "output_convention": component["output_convention"],
-            }),)
+            basis._phi_plan = basis._catalogue.plan()._children[0][2]
             basis._phi_compiled = None
             basis._phi_runtime = None
             basis._phi_site_basis = None
@@ -1274,9 +1258,13 @@ class Basis:
 
         if "explicit_contents" in component:
             from .config import _explicit_tagged_request
-            from ye3t.couplings import count
-            # Counting resolves the finite raw caps used by the same compiler.
-            return deepcopy(count(_explicit_tagged_request(self._resolved, component)).request)
+            return deepcopy(_explicit_tagged_request(self._resolved, component))
+
+        supplied = getattr(self, "_compiled_cauchy_artifact", None)
+        if supplied is None:
+            # Reuse the normalized request from screening. General compilation
+            # resolves the feature cap at the materialization boundary.
+            return self.catalogue.plan().to_dict()["request"]["components"][0]["groups"][0]["request"]
 
         ranks = tuple(int(rank) for rank in component["ranks"])
         summary = self.catalogue.repeated_content_summary()["by_component"][component["name"]]
@@ -1285,7 +1273,6 @@ class Basis:
                       for row in summary if row["rank"] == rank)
             for rank in ranks
         }
-        supplied = getattr(self, "_compiled_cauchy_artifact", None)
         if supplied is not None:
             from ye3t.couplings import CompiledTaggedCauchyImage
             if not isinstance(supplied, CompiledTaggedCauchyImage):
@@ -1295,14 +1282,13 @@ class Basis:
             for label in supplied.plan.report.labels:
                 rank = int(label["tensor_order"])
                 raw_by_rank[rank] = raw_by_rank.get(rank, 0) + 1
-        else:
-            preview = self.catalogue.counts()["by_component"][component["name"]]
-            raw_by_rank = preview["raw_opportunities_by_rank"]
         if any(record_counts[rank] < 1 or raw_by_rank.get(rank, 0) < 1
                for rank in ranks):
             raise ValueError("Configured tagged basis has no source records or raw opportunities.")
         catalogue = {
             **({"source_profile": component["source_profile"]} if "source_profile" in component else {}),
+            **({name: component[name] for name in ("l_mean_max_per_rank", "role_block_partitions_by_rank")
+                if name in component}),
             "nmax_per_rank": component["nmax_per_rank"],
             "lmax_per_rank": component["lmax_per_rank"],
             "source_block_partitions_by_rank": component["source_block_partitions_by_rank"],
@@ -1340,7 +1326,8 @@ class Basis:
                     rank, component["active_compiler_content_ids_by_rank"][str(rank)],
                     range(component["lmax_per_rank"][str(rank)] + 1),
                     multiplicity_partitions=component["source_block_partitions_by_rank"][str(rank)],
-                    eta_max=component.get("eta_max_per_rank", {}).get(str(rank))):
+                    eta_max=component.get("eta_max_per_rank", {}).get(str(rank)),
+                    l_mean_max=component.get("l_mean_max_per_rank", {}).get(str(rank))):
                 if ("odd" if sum(angular) % 2 else "even") != parity:
                     continue
                 report = count_couplings({
@@ -1465,6 +1452,12 @@ class Basis:
         }
 
     def _materialize_configured(self, *, ordinary_catalogue=None):
+        from ye3t._construction_context import _construction_scope
+        requested = self._resolved.get("runtime", {}).get("construction", {}).get("backend", "auto")
+        with _construction_scope(requested):
+            return self._materialize_configured_impl(ordinary_catalogue=ordinary_catalogue)
+
+    def _materialize_configured_impl(self, *, ordinary_catalogue=None):
         if self.source != "configured":
             return
         capability = self._resolution.capability_report
@@ -1501,8 +1494,8 @@ class Basis:
                     raise ValueError("Scalar ordinary catalogue cannot bind a full-M density basis.")
                 self._materialize_density_multiplets(component)
                 return
-            from ye3t_methods.atomistic.ace.catalogue_selection import resolve_ordinary_scalar_catalogues
-            from ye3t_methods.atomistic.ace.lammps_export import compile_ordinary_scalar_catalogue
+            from ye3t_methods.ace.catalogue_selection import resolve_ordinary_scalar_catalogues
+            from ye3t_methods.ace.lammps_export import compile_ordinary_scalar_catalogue
 
             ranks = tuple(int(rank) for rank in component["ranks"])
             counts = self.catalogue.counts()["by_component"][component["name"]]
@@ -1531,11 +1524,24 @@ class Basis:
                     for row in component["physical_eta_by_center"][center]) !=
                     physical_channels for center in self.elements[1:]):
                 raise RuntimeError("Physical eta bindings differ between central species.")
-            catalogue_id = "configured_ordinary_" + self._resolution.sha256[:16]
+            cache_config = (self._construction.get("runtime") or {}).get("cache", {})
+            cache_mode = self._resolved["runtime"]["cache"]["mode"]
+            cache_directory = cache_config.get("directory")
+            cache_directory = (default_linear_cache_directory() / "compiler" / "ordinary_density"
+                               if cache_directory is None else Path(cache_directory).expanduser())
+            # Cache policies retain the existing auto-mode coordinate namespace.
+            catalogue_identity = self._resolution.sha256
+            if cache_mode != "auto":
+                catalogue_resolution = deepcopy(self._resolved)
+                catalogue_resolution["runtime"]["cache"] = {"mode": "auto"}
+                catalogue_identity = hashlib.sha256(json.dumps(
+                    catalogue_resolution, sort_keys=True, separators=(",", ":"),
+                    allow_nan=False).encode("utf-8")).hexdigest()
+            catalogue_id = "configured_ordinary_" + catalogue_identity[:16]
             request = {
                 "tensor_orders": ranks,
                 "nmax_by_tensor_order": (
-                    {rank: max(component["active_compiler_content_ids_by_rank"][str(rank)])
+                    {str(rank): max(component["active_compiler_content_ids_by_rank"][str(rank)])
                      for rank in ranks} if physical_eta_bound else component["nmax_per_rank"]),
                 "lmax_by_tensor_order": component["lmax_per_rank"],
                 "channel_multiplicity_partitions_by_order":
@@ -1543,16 +1549,43 @@ class Basis:
                 "target_descriptor_counts": [compiled_expected],
                 **({"eta_max_per_rank": component["eta_max_per_rank"]}
                    if "eta_max_per_rank" in component else {}),
+                **({"l_mean_max_per_rank": component["l_mean_max_per_rank"]}
+                   if "l_mean_max_per_rank" in component else {}),
                 **({"content_ids_by_tensor_order":
                     component["active_compiler_content_ids_by_rank"]}
                    if physical_eta_bound else {}),
             }
             if ordinary_catalogue is None:
-                source, _manifest = resolve_ordinary_scalar_catalogues(
-                    request, catalogue_id=catalogue_id,
-                    target_parity=self._resolved["representation"]["parent"]["parity"])
-                application = compile_ordinary_scalar_catalogue(
-                    source, profile_id=catalogue_id + "_" + str(compiled_expected))
+                from ye3t.cache.artifacts import YE3TArtifactStore
+                from ye3t.representations.young_orthogonal import SPLIT_COORDINATE_CONVENTION
+
+                def build_application():
+                    membership_plans = {}
+                    source, _manifest = resolve_ordinary_scalar_catalogues(
+                        request, catalogue_id=catalogue_id,
+                        target_parity=self._resolved["representation"]["parent"]["parity"],
+                        construction_backend=self._resolved["runtime"].get(
+                            "construction", {}).get("backend"),
+                        _membership_plans=membership_plans)
+                    return compile_ordinary_scalar_catalogue(
+                        source, profile_id=catalogue_id + "_" + str(compiled_expected),
+                        _membership_plans=membership_plans)
+
+                if cache_mode == "off":
+                    application = build_application()
+                else:
+                    store = YE3TArtifactStore(
+                        directory=cache_directory,
+                        mode=None if cache_mode == "auto" else cache_mode)
+                    application = store.resolve(
+                        "ordinary_scalar_application", "configured_ordinary_application_v1",
+                        {"catalogue_id": catalogue_id, "request": request,
+                         "target_parity": self._resolved["representation"]["parent"]["parity"],
+                         "split_convention": SPLIT_COORDINATE_CONVENTION},
+                        builder=build_application,
+                        certificate={"passed": True, "checks": {"compiler_owned_rows": True}},
+                        required_certificate_checks=("compiler_owned_rows",),
+                    )["payload"]
             else:
                 application = deepcopy(ordinary_catalogue)
             application_counts = {rank: 0 for rank in ranks}
@@ -1575,6 +1608,8 @@ class Basis:
                 metadata={"global_young_sector": "(N)",
                           "basis_convention": "pace_complex_magnetic_y00_1"},
             )
+            from ye3t_methods.atomistic.cache import DescriptorBuildCache
+
             descriptor = YE3TDescriptors.ace({
                 "elements": self.elements,
                 "type_map": {name: index for index, name in enumerate(self.elements)},
@@ -1589,6 +1624,10 @@ class Basis:
                 "L_R": 0,
                 "M_R_values": [0],
                 "ordinary_scalar_catalogue": application,
+                "descriptor_cache": DescriptorBuildCache(
+                    cache_dir=cache_directory,
+                    cache_mode=None if cache_mode == "auto" else cache_mode),
+                "use_descriptor_cache": cache_mode != "off",
                 **({"restrict_neighbor_mu": tuple(range(chemical_width))}
                    if embedded and not physical_eta_bound else {}),
                 **({"_physical_content_channels": physical_channels}
@@ -1626,7 +1665,6 @@ class Basis:
                 tagged_cauchy_carrier_physical_image_plan, tagged_cauchy_carrier_schedule,
             )
 
-            ranks = tuple(int(rank) for rank in component["ranks"])
             preflight = self.catalogue.repeated_content_summary()["by_component"][component["name"]]
             record_cap = sum(row["candidate_fixed_contents_before_parity"] for row in preflight)
             cache_mode = self._resolved["runtime"]["cache"]["mode"]
@@ -1638,18 +1676,8 @@ class Basis:
                           **({"pair_cutoffs_A": {key: row["cutoff_A"] for key, row in
                               component["single_factors"]["radial"]["pair_parameters"].items()}}
                              if "pair_parameters" in component["single_factors"]["radial"] else {}),
-                          "catalogue": {
-                              "ranks": ranks,
-                              **({"tag_counts": component["tag_counts_per_rank"][str(ranks[0])]}
-                                 if len(ranks) == 1 else
-                                 {"tag_counts_by_rank": component["tag_counts_per_rank"]}),
-                              "nmax_per_rank": component["nmax_per_rank"],
-                              "lmax_per_rank": component["lmax_per_rank"],
-                              "source_block_partitions_by_rank":
-                                  component["source_block_partitions_by_rank"],
-                              "input_Lmax": self._resolved["representation"]["parent"]["L"],
-                              "max_records_per_rank": record_cap,
-                          }},
+                          "catalogue": _tagged_carrier_catalogue_config(
+                              component, self._resolved["representation"], record_cap)},
                 "representation": {"mode": "tagged_cauchy_carriers",
                                    "sector_policy": "tagged_mixed"},
                 "runtime": {"backend": "reference", "device": "cpu", "dtype": "float64",
@@ -1707,12 +1735,9 @@ class Basis:
         catalogue = dict(request["catalogue"])
         record_counts = {rank: int(catalogue["max_records_per_rank"][str(rank)])
                          for rank in ranks}
-        raw_by_rank = {rank: int(catalogue["max_features_per_rank"][str(rank)])
-                       for rank in ranks}
-        raw_count = sum(raw_by_rank.values())
-        if "explicit_contents" in component:
-            from ye3t.couplings import count
-            raw_count = count(request).raw_label_count
+        feature_caps = catalogue["max_features_per_rank"]
+        raw_count = (None if feature_caps == "all" else
+                     sum(int(feature_caps[str(rank)]) for rank in ranks))
         # Use the existing production polynomial evaluator for configured
         # auto/native requests; explicit tensor/reference requests remain
         # available for independent comparisons.
@@ -1727,9 +1752,12 @@ class Basis:
         compiler_validation = ("full" if YE3TArtifactStore(overlays=()).verify == "full"
                                else "integrity")
         if (len(ranks) == 1 and supplied_artifact is None and cache_mode == "auto"
+                and raw_count is not None
                 and "intermediate_selection" not in catalogue
                 and "source_profile" not in catalogue
                 and "chemical_patterns_by_rank" not in catalogue
+                and "role_block_partitions_by_rank" not in catalogue
+                and "l_mean_max_per_rank" not in catalogue
                 and not any(name in catalogue for name in ("eta_max_per_rank", "retained_max_per_rank"))):
             rank = ranks[0]
             materialized = Basis(
@@ -1759,6 +1787,7 @@ class Basis:
                     **({"pair_cutoffs_A": pair_cutoffs} if pair_cutoffs is not None else {}),
                     "compiled_cache_dir": (None if cache_mode == "off" else
                         default_linear_cache_directory() / "compiler" / "tagged_cauchy_image"),
+                    "compiled_cache_mode": cache_mode,
                     "compiler_validation": compiler_validation,
                     **({"compiled_artifact": supplied_artifact}
                        if supplied_artifact is not None else {}),
@@ -1773,7 +1802,7 @@ class Basis:
             )
         preflight = descriptor.metadata["tagged_cauchy_image_preflight"]
         compiled = descriptor.metadata["tagged_cauchy_image_compiled"]
-        if (int(preflight.raw_label_count) != raw_count or
+        if ((raw_count is not None and int(preflight.raw_label_count) != raw_count) or
                 len(labels) != int(descriptor.metadata["feature_count"]) or
                 len(labels) != len(compiled.payload["image_coordinate_provenance"])):
             raise RuntimeError("Configured tagged physical image differs from compiler preview or labels.")
@@ -1993,6 +2022,33 @@ class Basis:
             materialize_shell_basis(self)
         if self.source == "configured":
             self._materialize_configured()
+        if self.source == "ordered_role_cauchy" and not self._labels:
+            target = self._factor_request["target"]
+            self._labels = tuple(FeatureLabel(index, self.source,
+                f"compiler_a:{index}", {"N": sum(self._factor_request["block_sizes"]),
+                    "L": target["L"], "parent_partition": tuple(target["young_partition"]),
+                    "parity": target["o3_parity"], "compiler_label": label})
+                for index, label in enumerate(self.catalogue.plan().iter_labels()))
+        if self.source == "explicit_phi" and not self._labels:
+            from ye3t.couplings import plan
+
+            component = self._resolved["components"][0]
+            alpha = component["selected_typed_alpha"]
+            compiler_label, = self._phi_plan.iter_labels()
+            if (compiler_label.multiplicity_index != alpha
+                    or compiler_label.partition != (4, 4)
+                    or compiler_label.L_R != 2):
+                raise ArithmeticError("Ordered Phi compiler label disagrees with selected route.")
+            compiler_plan = plan(self._phi_plan._report())
+            binding = compiler_plan.validation_report["alpha_bindings"][alpha]
+            self._labels = (FeatureLabel(0, "explicit_phi", f"compiler_alpha:{alpha}", {
+                "N": 8, "L": 2, "parent_partition": [4, 4],
+                "selected_full_alpha": alpha,
+                "compiler_label": compiler_label.to_dict(),
+                "alpha_binding": binding,
+                "compiler_plan_hash": compiler_plan.convention_hash,
+                "output_convention": component["output_convention"],
+            }),)
         if self.source == "legacy_composite":
             raise RuntimeError(
                 "The legacy composite has no serialized compiler label order; "
@@ -2317,8 +2373,8 @@ class Basis:
         from ye3t import couplings
 
         if self._compiled_factor_plan is None:
-            self._compiled_factor_plan = couplings.compile(
-                couplings.plan(self._factor_report)
+            self._compiled_factor_plan = self.catalogue.plan().materialize(
+                construction_backend=self._factor_constructor,
             )
         if self._execution_plan is None:
             self._execution_plan = couplings.lower_ordered_role_cauchy_execution_plan(
@@ -2342,8 +2398,8 @@ class Basis:
         values, _ = self._factor_runtime.evaluate(
             factors, factor_types=factor_types
         )
-        expected = (self._factor_report["multiplet_count"],
-                    self._factor_report["tableau_count"],
+        expected = (self._factor_counts["multiplet_count"],
+                    self._factor_counts["tableau_count"],
                     2 * self._factor_request["target"]["L"] + 1)
         if tuple(values.shape[-3:]) != expected:
             raise ArithmeticError("Coupled factor axes differ from the core count.")
@@ -2397,6 +2453,7 @@ class Basis:
             cache_mode = self._resolved["runtime"].get("cache", {}).get("mode", "auto")
             self._phi_compiled = compile_coupling(
                 self._phi_plan,
+                construction_backend=self._resolved["runtime"].get("construction", {}).get("backend", "auto"),
                 subduction_materialization_backend="numeric_cached",
                 subduction_cache_dir=False if cache_mode == "off" else None,
             )
@@ -2474,7 +2531,7 @@ class Basis:
             target = self._factor_request["target"]
             return (f"Basis(source=ordered_role_cauchy, N={sum(self._factor_request['block_sizes'])}, "
                     f"lambda={tuple(target['young_partition'])}, L={target['L']}, "
-                    f"copies={len(self.labels)})")
+                    f"copies={self._factor_counts['count']})")
         if self.source == "explicit_phi":
             return (f"Basis(source=explicit_phi, elements={self.elements}, cutoff_A={self.cutoff:g}, "
                     "output_axes=(selected_path, 14 tableaux, 5 magnetic components))")
@@ -2929,8 +2986,20 @@ def _tagged_full_m_property_plan(basis, fitted, convention):
 
 def _prepared_training_structures(structures, energy_key, force_key, stress_key,
                                   force_weight, stress_weight):
+    """Copy labelled structures; stress_weight may be one value per structure.
+
+    A stress label is required and normalized only where its weight is positive.
+    """
+    structures = list(structures)
+    if np.ndim(stress_weight):
+        stress_weights = np.asarray(stress_weight, dtype=float)
+        if stress_weights.shape != (len(structures),):
+            raise ValueError("Per-structure stress weights must match the structures.")
+    else:
+        stress_weights = np.full(len(structures), float(bool(stress_weight)))
     prepared = []
     for index, atoms in enumerate(structures):
+        stress_weight = stress_weights[index]
         if not hasattr(atoms, "get_chemical_symbols"):
             raise TypeError("fit expects a sequence of ASE Atoms objects.")
         results = getattr(getattr(atoms, "calc", None), "results", {}) or {}
@@ -4107,7 +4176,7 @@ class LinearModel:
                     path = Path(temporary.name) / "model.yace"
                     self.export_lammps(path)
                     if self.reference_energies:
-                        from ye3t_methods.atomistic.ace.yace import read_yace
+                        from ye3t_methods.ace.yace import read_yace
 
                         exported = read_yace(path, compatibility="lammps_pace_linear_v1")
                         expected = [float(self._fitted.bias) +
@@ -4149,14 +4218,20 @@ class LinearModel:
             neighbors=neighbors, **kwargs,
         )
 
-    def score(self, structures, *, config=None, evaluator=None, neighbors=None):
+    def score(self, structures, *, config=None, evaluator=None, neighbors=None,
+              missing_targets="error"):
         """Return energy/force/stress RMSE on labeled ASE structures.
 
         Energies are divided by each structure's atom count before averaging.
         Forces and stresses are averaged over their individual components.
         Configured target keys use the same names as ``fit``. Reference labels
         and calculators on the input structures remain untouched.
+        ``missing_targets="skip"`` scores each target only on structures that
+        carry its label and reports ``<target>_structure_count``.
         """
+        if missing_targets not in {"error", "skip"}:
+            raise ValueError("missing_targets must be 'error' or 'skip'.")
+        skip_missing = missing_targets == "skip"
         settings = {} if config is None else config
         targets = settings.get("targets", {})
         runtime = settings.get("runtime", {})
@@ -4170,6 +4245,7 @@ class LinearModel:
             neighbors=neighbors if neighbors is not None else runtime.get("neighbors"))
         sums = {name: 0.0 for name in keys}
         counts = {name: 0 for name in keys}
+        labelled = {name: 0 for name in keys}
         frames = 0
         for reference in structures:
             if not len(reference):
@@ -4183,9 +4259,17 @@ class LinearModel:
                     expected = reference.arrays[key]
                 elif key in reference.info:
                     expected = reference.info[key]
+                elif skip_missing and (key != name or reference.calc is None):
+                    continue
                 elif key == name:
-                    expected = (reference.get_potential_energy() if name == "energy" else
-                                reference.get_forces() if name == "forces" else reference.get_stress())
+                    from ase.calculators.calculator import PropertyNotImplementedError
+                    try:
+                        expected = (reference.get_potential_energy() if name == "energy" else
+                                    reference.get_forces() if name == "forces" else reference.get_stress())
+                    except PropertyNotImplementedError:
+                        if not skip_missing:
+                            raise
+                        continue
                 else:
                     raise ValueError(f"Missing {name} target {key!r}.")
                 actual = (atoms.get_potential_energy() if name == "energy" else
@@ -4201,6 +4285,7 @@ class LinearModel:
                     raise FloatingPointError(f"Nonfinite {name} target or prediction.")
                 sums[name] += float(np.square(difference).sum())
                 counts[name] += difference.size
+                labelled[name] += 1
             frames += 1
         if not frames:
             raise ValueError("Scoring requires at least one structure.")
@@ -4210,6 +4295,8 @@ class LinearModel:
             if count:
                 result[f"{name}_rmse_{units[name]}"] = float(np.sqrt(sums[name]/count))
                 result[f"{name}_component_count"] = count
+                if skip_missing:
+                    result[f"{name}_structure_count"] = labelled[name]
         return result
 
     def predict_uncertainty(self, atoms):
@@ -4567,8 +4654,33 @@ class LinearModel:
                                           runtime=construction["runtime"])
                 if basis._resolution.sha256 != payload["resolution_sha256"]:
                     raise ValueError("Full-M basis resolution hash mismatch.")
-                basis._embedded_tagged_carriers = payload["compiled_catalogue"]
-                basis._materialize_configured()
+                compiled_catalogue = payload["compiled_catalogue"]
+                basis._embedded_tagged_carriers = compiled_catalogue
+                requested_representation = basis._resolved["representation"]
+                requested_inputs = requested_representation["uncoupled_factor_inputs"]
+                historically_omitted = {"eta_max_per_rank", "retained_max_per_rank"}
+                requested_caps = {name: value for name, value in requested_inputs.items()
+                                  if name in historically_omitted}
+                embedded_request = (compiled_catalogue.get("request")
+                                    if isinstance(compiled_catalogue, dict) else None)
+                embedded_inputs = (embedded_request.get("catalogue")
+                                   if isinstance(embedded_request, dict) else None)
+                historical_inputs = (bool(requested_caps) and isinstance(embedded_inputs, dict)
+                                     and historically_omitted.isdisjoint(embedded_inputs))
+                if historical_inputs:
+                    # Original v1/v2 writers retained these caps in the
+                    # public construction but omitted them from the compiler
+                    # request. Reconstruct that exact request for replay. The
+                    # descriptor still validates the complete embedded hash,
+                    # normalized request, and compiler source membership.
+                    basis._resolved["representation"] = {
+                        **requested_representation, "uncoupled_factor_inputs": {
+                            name: value for name, value in requested_inputs.items()
+                            if name not in historically_omitted}}
+                try:
+                    basis._materialize_configured()
+                finally:
+                    basis._resolved["representation"] = requested_representation
                 if (basis.source != "tagged_carriers" or
                         basis._resolved["compiler_hash"] != payload["compiler_hash"] or
                         basis._tagged_carrier_plan_hash != payload["physical_image_plan_hash"] or
@@ -4656,6 +4768,18 @@ class LinearModel:
                         cartesian_tesseral_convention_hash(parent["L"], parent["parity"])):
                     raise ValueError("Full-M Cartesian conversion hash mismatch.")
                 fitted["beta"] = beta
+                if historical_inputs:
+                    from collections import Counter
+
+                    basis.catalogue._bind_stored_request(
+                        embedded_request,
+                        selected_by_rank=Counter(int(label.as_dict()["N"]) for label in basis.labels),
+                    )
+                    basis._resolved["historical_tagged_source"] = {
+                        "artifact_schema": payload["schema"],
+                        "requested_caps": deepcopy(requested_caps),
+                        "effective_compiler_request": deepcopy(embedded_request),
+                    }
                 model = cls(basis)
             elif payload.get("schema") == "ye3t_tagged_cauchy_composite_v1":
                 fitted = _read_legacy_composite(target)

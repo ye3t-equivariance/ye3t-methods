@@ -11,7 +11,7 @@ from ye3t_methods.studies.ni_linear import compare_saved_models
 
 example = Path(__file__).resolve().parent
 workflow = Path(os.environ.get("YE3T_WORKFLOW_ROOT", "~/ye3t-workflows")).expanduser()
-config = {
+cfg_ye3t = config = {
     "metadata": {
         "schema": "ye3t_config_v1", "name": "ni_saved_model_rmse", "status": "publication",
         "dataset_root": str(example.parents[1] / "data" / "mlearn"),

@@ -5,7 +5,9 @@ import hashlib
 import json
 import math
 import warnings
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import field
 from pathlib import Path
 
@@ -50,7 +52,7 @@ from ye3t_methods.atomistic.ace_labeler import ExactACELabeler
 from ye3t_methods.atomistic.equivariant_calc.gradients import LAMMPSPaceLikeOutput, edge_vectors_from_positions
 from ye3t_methods.atomistic.equivariant_calc.labeling import CompactLabel, DescriptorSpec, normalize_compact_label
 from ye3t_methods.atomistic._record import recordclass
-from ye3t_methods.atomistic.representations import YE3TRepresentation, normalize_a_s_subselection
+from ye3t_methods.atomistic.representations import YE3TRepresentation, normalize_a_s_subselection, _A_s_role_policy_report_from_metadata
 from ye3t_methods.atomistic.utils.element_defaults import (
     build_explicit_type_map,
     infer_elements_from_ase_atoms,
@@ -984,6 +986,17 @@ def _phi_complete_inventory_from_phi_config(representation, phi_config, cfg):
                 subduction_cache_dir=subduction_cache_dir,
                 compare_exact_projector=bool(cfg.get("compare_exact_projector", False)),
             )
+            if coupler.subduction_maps:
+                subduction = coupler.subduction_maps[0].to_dict()
+            else:
+                compact, = (table for table in coupler.factorized_coefficient_tables
+                            if table.get("kind") == "typed_joint_factorized_v1")
+                subduction = {
+                    "map_kind": compact["kind"],
+                    "coordinate_convention": compact["coordinate_convention"],
+                    "analytic_young": compact["analytic_young"],
+                    "young_tables": deepcopy(compact["young_tables"]),
+                }
             coupler_records.append(
                 {
                     "target_partition": [int(part) for part in target_partition],
@@ -991,8 +1004,9 @@ def _phi_complete_inventory_from_phi_config(representation, phi_config, cfg):
                     "multiplicity": int(record.multiplicity),
                     "coupler_certificate": coupler.certificate.to_dict(),
                     "joint_cache_key": coupler.cache_key(),
-                    "subduction_map": coupler.subduction_maps[0].to_dict(),
+                    "subduction_map": subduction,
                     "angular_map": coupler.angular_maps[0].to_dict(),
+                    "component_inventory": coupler.component_inventory(),
                 }
             )
             total_couplers += 1
@@ -1846,7 +1860,7 @@ def _normalize_a_s_subselection(value=None):
     return normalize_a_s_subselection(value)
 
 
-def _a_s_readout_for_subselection(subselection, requested_readout=None):
+def _a_s_readout_for_subselection(subselection, requested_readout=None, *, slot_sectors=None):
     subselection = _normalize_a_s_subselection(subselection)
     if subselection is None:
         return requested_readout
@@ -1868,6 +1882,10 @@ def _a_s_readout_for_subselection(subselection, requested_readout=None):
             "ye3_slot_specht_power",
         },
     }
+    if subselection == "fully_symmetric" and requested == "ye3_power":
+        if tuple(str(value).strip().lower() for value in (slot_sectors or ())) != ("trivial",):
+            raise ValueError("A_s fully_symmetric ye3_power requires exactly the trivial role sector.")
+        allowed[subselection].add("ye3_power")
     out = defaults[subselection] if requested is None else requested
     if out not in allowed[subselection]:
         raise ValueError(
@@ -1892,14 +1910,6 @@ def _config_bool(value, *, default=False):
     raise ValueError(f"Expected a boolean-like value, got {value!r}.")
 
 
-def _a_s_slot_specht_partitions_from_payload(value):
-    if value is None:
-        return tuple()
-    if isinstance(value, (str, bytes)):
-        raise TypeError("A_s slot_specht_partitions must be a sequence of integer sequences, not a string.")
-    return tuple(tuple(int(part) for part in partition) for partition in value)
-
-
 def _a_s_role_coordinate_policy(cfg, representation):
     metadata = dict(getattr(representation, "metadata", {}) or {})
     role_payload = {}
@@ -1921,6 +1931,10 @@ def _a_s_role_coordinate_policy(cfg, representation):
         {
             key: cfg[key]
             for key in (
+                "role_count", "slot_count", "num_slots", "permuted_role_count", "permuted_slot_count",
+                "role_names", "slot_roles", "role_permutation_blocks", "slot_permutation_blocks",
+                "ordinary_ace_symmetric_density", "treat_as_ordinary_ace_density", "A_s_as_ordinary_ACE_density",
+                "force_ordinary_ace_symmetric_density", "force_A_s_as_ordinary_ACE_density",
                 "role_coordinate_policy",
                 "A_s_role_coordinate_policy",
                 "identical_role_filters_declared",
@@ -1936,6 +1950,10 @@ def _a_s_role_coordinate_policy(cfg, representation):
         {
             key: metadata[key]
             for key in (
+                "role_count", "slot_count", "num_slots", "permuted_role_count", "permuted_slot_count",
+                "role_names", "slot_roles", "role_permutation_blocks", "slot_permutation_blocks",
+                "ordinary_ace_symmetric_density", "treat_as_ordinary_ace_density", "A_s_as_ordinary_ACE_density",
+                "force_ordinary_ace_symmetric_density", "force_A_s_as_ordinary_ACE_density",
                 "role_coordinate_policy",
                 "A_s_role_coordinate_policy",
                 "identical_role_filters_declared",
@@ -1987,6 +2005,7 @@ def _a_s_role_coordinate_policy(cfg, representation):
             f"got {policy!r}."
         )
     return {
+        **role_payload,
         "role_coordinate_policy": policy,
         "identical_role_filters_declared": bool(identical),
         "role_coordinate_discarded_before_young_projection": bool(discarded),
@@ -1996,30 +2015,6 @@ def _a_s_role_coordinate_policy(cfg, representation):
         ),
         "source": "descriptor_config_or_representation_metadata",
         "shared_spec_carrier_policy_report": shared_spec_report,
-    }
-
-
-def _validate_A_s_role_coordinate_policy_for_partitions(policy_report, partitions):
-    partitions = _a_s_slot_specht_partitions_from_payload(partitions)
-    nontrivial = tuple(partition for partition in partitions if len(partition) > 1)
-    collapse_declared = bool(
-        policy_report["identical_role_filters_declared"]
-        and policy_report["role_coordinate_discarded_before_young_projection"]
-    )
-    if nontrivial and collapse_declared:
-        raise ValueError(
-            "Nontrivial A_s Young sectors require a retained role coordinate before Young coupling. "
-            "The supplied config declares identical role filters and discards the role coordinate, "
-            "which collapses the role module to the trivial representation and makes nontrivial "
-            f"slot-Specht partitions vanish: {nontrivial!r}."
-        )
-    return {
-        **dict(policy_report),
-        "slot_specht_partitions": partitions,
-        "nontrivial_slot_specht_partitions": nontrivial,
-        "nontrivial_sector_requested": bool(nontrivial),
-        "collapse_declared": bool(collapse_declared),
-        "passed": bool((not nontrivial) or not collapse_declared),
     }
 
 
@@ -2213,7 +2208,7 @@ def _direct_compact_labels_from_feature_filters(settings, feature_filters):
                     ),
                     max_labels=spec.get("max_labels", settings.max_labels_per_rank),
                     validation_scope="counts",
-                    metadata={"consumer": "ye3t_methods.atomistic.ace.descriptors.direct_feature_filter_labels"},
+                    metadata={"consumer": "ye3t_methods.ace.descriptors.direct_feature_filter_labels"},
                 )
                 for label in report["labels"]:
                     label = normalize_compact_label(label)
@@ -6343,6 +6338,7 @@ class YE3TDescriptors:
                 "ranks", "nmax_per_rank", "lmax_per_rank", "nmax", "lmax",
                 "source_block_partitions_by_rank", "max_source_blocks", "tag_counts",
                 "tag_counts_by_rank",
+                "eta_max_per_rank", "retained_max_per_rank",
                 "kappa_policy", "tag_sectors", "max_features_per_rank",
                 "max_records_per_rank", "input_Lmax", "source_family_id",
             }
@@ -6513,10 +6509,8 @@ class YE3TDescriptors:
                     "tagged_cauchy_image requires a positive cutoff_A."
                 )
             if "catalogue" in tagged_cauchy_payload:
-                from ye3t.couplings import compile as compile_coupling
-                from ye3t.couplings import count as count_coupling
-                from ye3t.couplings import plan as plan_coupling
                 from ye3t.couplings import tagged_cauchy_image_request
+                from ye3t.couplings.tagged_artifact_cache import _resolve_tagged_image_artifact
                 from ye3t_methods.atomistic.tagged_cauchy_image import (
                     TaggedCauchyImageEvaluator, realify_tagged_cauchy_image,
                     tagged_cauchy_source_plan,
@@ -6531,76 +6525,12 @@ class YE3TDescriptors:
                     catalogue=tagged_cauchy_payload["catalogue"], species=canonical_elements)
                 supplied_artifact = tagged_cauchy_payload.pop("compiled_artifact", None)
                 compiler_validation = tagged_cauchy_payload.get("compiler_validation", "full")
-                if compiler_validation not in {"full", "certificate", "integrity"}:
-                    raise ValueError("compiler_validation must be full or certificate or integrity.")
-                cache_dir = tagged_cauchy_payload.get("compiled_cache_dir")
-                preflight = None
-                cache_path = (None if cache_dir is None else
-                              Path(cache_dir)/(request["request_hash"]+".json"))
-                if supplied_artifact is None and (cache_path is None or not cache_path.exists()):
-                    preflight = count_coupling(request)
-                    if cache_path is not None:
-                        legacy_path = Path(cache_dir)/(preflight.convention_hash+".json")
-                        if legacy_path.exists():
-                            from ye3t.couplings import CompiledTaggedCauchyImage
-                            legacy = CompiledTaggedCauchyImage.from_dict(
-                                json.loads(legacy_path.read_text()),
-                                compiler_validation=compiler_validation, _consume=True)
-                            if legacy.plan.report.convention_hash != preflight.convention_hash:
-                                raise ValueError("General tagged compiler cache inventory mismatch.")
-                            supplied_artifact = legacy
-                            # Adopt the accepted entry under its request key,
-                            # retaining one coefficient payload on disk.
-                            try:
-                                legacy_path.replace(cache_path)
-                            except FileNotFoundError:
-                                if not cache_path.exists():
-                                    raise
-                if supplied_artifact is not None:
-                    from ye3t.couplings import CompiledTaggedCauchyImage
 
-                    compiled = (supplied_artifact.validate(compiler_validation=compiler_validation)
-                                if isinstance(supplied_artifact, CompiledTaggedCauchyImage)
-                                else CompiledTaggedCauchyImage.from_dict(
-                                    supplied_artifact, compiler_validation=compiler_validation))
-                    expected_request = request if preflight is None else preflight.request
-                    if compiled.plan.report.request["request_hash"] != expected_request["request_hash"]:
-                        raise ValueError("Supplied Cauchy artifact request differs from the basis catalogue.")
-                    preflight = compiled.plan.report
-                elif cache_path is not None and cache_path.exists():
-                    from ye3t.couplings import CompiledTaggedCauchyImage
-                    # This fresh file-decoded tree has no external owner.
-                    compiled = CompiledTaggedCauchyImage.from_dict(json.loads(cache_path.read_text()),
-                        compiler_validation=compiler_validation, _consume=True)
-                    preflight = compiled.plan.report
-                    expected_request = request
-                    if request["catalogue"].get("max_features_per_rank") == "all":
-                        expected_request = tagged_cauchy_image_request(
-                            catalogue={**request["catalogue"], "max_features_per_rank":
-                                preflight.request["catalogue"]["max_features_per_rank"]},
-                            species=canonical_elements)
-                    if preflight.request["request_hash"] != expected_request["request_hash"]:
-                        raise ValueError("General tagged compiler cache request mismatch.")
-                else:
-                    compiled = compile_coupling(plan_coupling(preflight))
-                    # Construction supplies the physical image. Apply the
-                    # selected loading checks before writing its cache entry.
-                    from ye3t.couplings import CompiledTaggedCauchyImage
-                    compiled.validate(compiler_validation=compiler_validation)
-                    if cache_path is not None:
-                        import tempfile
-                        cache_path.parent.mkdir(parents=True, exist_ok=True)
-                        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                dir=cache_path.parent, prefix=cache_path.name+".",
-                                suffix=".tmp", delete=False) as handle:
-                            temporary_path = Path(handle.name)
-                            try:
-                                json.dump(compiled.to_dict(), handle, sort_keys=True)
-                            except BaseException:
-                                handle.close()
-                                temporary_path.unlink(missing_ok=True)
-                                raise
-                        temporary_path.replace(cache_path)
+                compiled = _resolve_tagged_image_artifact(
+                    request, directory=tagged_cauchy_payload.get("compiled_cache_dir"),
+                    compiler_validation=compiler_validation, supplied=supplied_artifact,
+                    cache_mode=tagged_cauchy_payload.get("compiled_cache_mode"))
+                preflight = compiled.plan.report
                 program = realify_tagged_cauchy_image(compiled, compiler_validation=compiler_validation, _copy=False)
                 source = tagged_cauchy_source_plan(compiled, cutoff, program,
                     pair_cutoffs=tagged_cauchy_payload.get("pair_cutoffs_A"),
@@ -7027,11 +6957,10 @@ class YE3TDescriptors:
                 "representation_subselection",
                 representation_payload.get("slot_subselection", None),
             )
-        if representation_subselection is not None:
-            lifted_payload["readout_mode"] = _a_s_readout_for_subselection(
-                representation_subselection,
-                lifted_payload.get("readout_mode", None),
-            )
+        if representation_subselection is None and isinstance(representation_payload, YE3TRepresentation):
+            representation_subselection = representation_payload.metadata.get("representation_subselection")
+        if representation_subselection is not None and lifted_payload.get("readout_mode") is None:
+            lifted_payload["readout_mode"] = _a_s_readout_for_subselection(representation_subselection)
         if "ye3_slot_sectors" not in lifted_payload:
             if isinstance(representation_payload, YE3TRepresentation):
                 sectors = representation_payload.metadata.get("slot_sectors", None)
@@ -7083,6 +7012,7 @@ class YE3TDescriptors:
                 ),
                 coupling_tree=str(representation.get("coupling_tree", cfg.get("coupling_tree", "balanced"))),
                 fast_path_policy=str(representation.get("fast_path_policy", "auto")),
+                slot_sectors=representation.get("slot_sectors", None),
                 slot_specht_partitions=representation.get("slot_specht_partitions", None),
                 metadata=dict(representation.get("metadata", {})),
             )
@@ -7092,6 +7022,28 @@ class YE3TDescriptors:
                 default_family="ye3t",
                 default_basis_mode="filtered_A_s",
             )
+        representation_subselection = (representation_subselection or
+                                       representation.metadata.get("representation_subselection"))
+        if representation_subselection is not None:
+            _a_s_readout_for_subselection(representation_subselection, lifted_config.readout_mode,
+                                         slot_sectors=lifted_config.ye3_slot_sectors)
+        if (_normalize_a_s_subselection(representation_subselection) == "fully_symmetric"
+                and lifted_config.readout_mode == "ye3_power"
+                and lifted_payload.get("ye3_slot_specht_partitions") is not None
+                and any(len(partition) > 1 for partition in lifted_config.ye3_slot_specht_partitions)):
+            raise ValueError("A_s fully_symmetric ye3_power requires a trivial role-Specht selection.")
+        selected_sectors = representation.metadata.get("slot_sectors")
+        if (lifted_config.readout_mode == "ye3_power" and selected_sectors is not None
+                and tuple(str(value).strip().lower() for value in selected_sectors) != lifted_config.ye3_slot_sectors):
+            raise ValueError("A_s representation sectors disagree with the normalized source sectors.")
+        selected_partitions = representation.metadata.get("slot_specht_partitions")
+        if selected_partitions is not None:
+            selected_report = _A_s_role_policy_report_from_metadata(
+                selected_partitions, representation.metadata, role_count=lifted_config.num_filters)
+            if lifted_config.readout_mode != "ye3_slot_specht_power":
+                raise ValueError("A_s slot-Specht selection requires readout_mode='ye3_slot_specht_power'.")
+            if selected_report["slot_specht_partitions"] != lifted_config.ye3_slot_specht_partitions:
+                raise ValueError("A_s representation partitions disagree with the normalized source partitions.")
         basis_backend = representation.metadata.get("basis_backend", "orbital_basis")
         representation_level = representation.metadata.get(
             "representation_level",
@@ -7106,10 +7058,23 @@ class YE3TDescriptors:
             else:
                 representation_level = "slot_specht_central_projector_norms"
                 runtime_status_detail = "implemented_A_s_slot_specht_scalar_projector_norms"
-        role_coordinate_policy = _validate_A_s_role_coordinate_policy_for_partitions(
-            _a_s_role_coordinate_policy(cfg, representation),
-            getattr(lifted_config, "ye3_slot_specht_partitions", ()),
+        source_policy = _a_s_role_coordinate_policy(cfg, representation)
+        role_options = {**representation.metadata, **source_policy}
+        if (lifted_config.readout_mode in {"ye3_power", "ye3_slot_specht_power"}
+                and any(int(role_options[key]) != lifted_config.num_filters
+                        for key in ("permuted_role_count", "permuted_slot_count") if key in role_options)):
+            raise ValueError("A_s power readouts use the full source role action; "
+                             "the permuted role count must equal num_filters.")
+        role_coordinate_policy = _A_s_role_policy_report_from_metadata(
+            (lifted_config.ye3_slot_specht_partitions
+             if lifted_config.readout_mode == "ye3_slot_specht_power" else
+             lifted_config.ye3_slot_sectors if lifted_config.readout_mode == "ye3_power" else ()),
+            role_options, role_count=lifted_config.num_filters,
         )
+        role_coordinate_policy = {**source_policy, **role_coordinate_policy}
+        if not role_coordinate_policy["passed"]:
+            raise ValueError("Nontrivial A_s Young sectors require a retained role coordinate before Young coupling. "
+                             + "; ".join(role_coordinate_policy["reasons"]))
         requested_target_L_R = int(cfg.get("target_L_R", cfg.get("L_R", 0)))
         requested_M_R_values = cfg.get("target_M_R_values", cfg.get("M_R_values", None))
         matrix_unit_capability = _a_s_matrix_unit_runtime_capability_report(
@@ -7768,7 +7733,8 @@ class YE3TModel:
             )
             if subselection is not None:
                 try:
-                    _a_s_readout_for_subselection(subselection, readout_mode)
+                    _a_s_readout_for_subselection(subselection, readout_mode,
+                                                 slot_sectors=lifted_payload.get("ye3_slot_sectors"))
                 except ValueError as exc:
                     reasons.append(str(exc))
             if subselection == "equivariant" and readout_mode == "symmetric_linear":
@@ -8331,7 +8297,7 @@ class YE3TModel:
             metadata["reference_energy_targets"] = dict(reference_target_metadata)
             fitted._ye3t_linear_fit_metadata = metadata
             return fitted
-        from ye3t_methods.atomistic.ace.linear_ace import fit_linear_ace
+        from ye3t_methods.ace.linear_ace import fit_linear_ace
 
         fit_kwargs = descriptor.linear_fit_kwargs()
         model_variant_cap = cfg.pop("max_variants_per_label", None)

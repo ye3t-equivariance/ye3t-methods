@@ -4840,8 +4840,8 @@ class SiteBasisV2(torch.nn.Module):
         ).sum(dim=2).real / safe_denom.pow(2).view(1, -1)
         return root_adjoint, count_adjoint
 
-    def position_vjp_from_record_batched(self, record, channel_adjoint):
-        """Apply a stored site-basis VJP record to batched channel adjoints."""
+    def _edge_gradient_from_record_batched(self, record, channel_adjoint):
+        """Contract stored edge derivatives with batched density adjoints."""
 
         channel_adjoint = channel_adjoint.to(
             device=record.final_atomic_base.device,
@@ -4862,8 +4862,29 @@ class SiteBasisV2(torch.nn.Module):
             n_atoms=record.n_atoms,
             channels=record.channels,
         )
-        edge_adjoint = raw_adjoint.index_select(1, record.centers)
-        edge_grad = (edge_adjoint.unsqueeze(-1) * record.edge_dx.unsqueeze(0)).sum(dim=2).real
+        batch, channels = int(raw_adjoint.shape[0]), int(raw_adjoint.shape[2])
+        edge_count = int(record.centers.numel())
+        dtype = torch.promote_types(raw_adjoint.dtype, record.edge_dx.dtype)
+        if dtype == raw_adjoint.dtype:
+            element_bytes = raw_adjoint.element_size()
+        elif dtype == record.edge_dx.dtype:
+            element_bytes = record.edge_dx.element_size()
+        else:
+            element_bytes = torch.empty((), dtype=dtype).element_size()
+        temporary_bytes_per_edge = 4 * batch * channels * element_bytes
+        temporary_budget = 64 * 1024 * 1024
+        if edge_count * temporary_bytes_per_edge <= temporary_budget:
+            edge_adjoint = raw_adjoint.index_select(1, record.centers)
+            edge_grad = (edge_adjoint.unsqueeze(-1) * record.edge_dx.unsqueeze(0)).sum(dim=2).real
+        else:
+            edge_chunk_size = max(1, temporary_budget // max(1, temporary_bytes_per_edge))
+            edge_grad_chunks = []
+            for start in range(0, edge_count, edge_chunk_size):
+                stop = min(start + edge_chunk_size, edge_count)
+                edge_adjoint = raw_adjoint.index_select(1, record.centers[start:stop]).to(dtype=dtype)
+                edge_dx = record.edge_dx[start:stop].to(dtype=dtype)
+                edge_grad_chunks.append(torch.einsum("bec,ecd->bed", edge_adjoint, edge_dx).real)
+            edge_grad = torch.cat(edge_grad_chunks, dim=1)
         if self.cfg.atomic_base_normalization == "soft_neighbor":
             _, weights_dx = self._soft_neighbor_weights_with_dx(
                 bond_idx=record.bond_idx,
@@ -4871,6 +4892,13 @@ class SiteBasisV2(torch.nn.Module):
                 dr_dx=record.dr_dx,
             )
             edge_grad = edge_grad + count_adjoint.index_select(1, record.centers).unsqueeze(-1) * weights_dx.unsqueeze(0)
+
+        return edge_grad
+
+    def position_vjp_from_record_batched(self, record, channel_adjoint):
+        """Apply a stored site-basis VJP record to batched channel adjoints."""
+
+        edge_grad = self._edge_gradient_from_record_batched(record, channel_adjoint)
 
         use_batched_scatter = bool(
             edge_grad.is_cuda
@@ -4904,34 +4932,7 @@ class SiteBasisV2(torch.nn.Module):
     def strain_vjp_from_record_batched(self, record, channel_adjoint):
         """Apply a stored site-basis VJP record to batched homogeneous-strain rows."""
 
-        channel_adjoint = channel_adjoint.to(
-            device=record.final_atomic_base.device,
-            dtype=self.cfg.complex_dtype,
-        )
-        expected_tail = tuple(record.final_atomic_base.shape)
-        if channel_adjoint.ndim != 3 or tuple(channel_adjoint.shape[1:]) != expected_tail:
-            raise ValueError(
-                f"channel_adjoint must have shape (batch, {expected_tail[0]}, {expected_tail[1]}); "
-                f"got {tuple(channel_adjoint.shape)}"
-            )
-        raw_adjoint, count_adjoint = self._normalization_reverse_batched(
-            record.raw_atomic_base,
-            channel_adjoint,
-            centers=record.centers,
-            bond_idx=record.bond_idx,
-            r=record.r,
-            n_atoms=record.n_atoms,
-            channels=record.channels,
-        )
-        edge_adjoint = raw_adjoint.index_select(1, record.centers)
-        edge_grad = (edge_adjoint.unsqueeze(-1) * record.edge_dx.unsqueeze(0)).sum(dim=2).real
-        if self.cfg.atomic_base_normalization == "soft_neighbor":
-            _, weights_dx = self._soft_neighbor_weights_with_dx(
-                bond_idx=record.bond_idx,
-                r=record.r,
-                dr_dx=record.dr_dx,
-            )
-            edge_grad = edge_grad + count_adjoint.index_select(1, record.centers).unsqueeze(-1) * weights_dx.unsqueeze(0)
+        edge_grad = self._edge_gradient_from_record_batched(record, channel_adjoint)
         displacement = record.dr_dx.to(edge_grad.dtype) * record.r.to(edge_grad.dtype).unsqueeze(-1)
         return torch.einsum("bea,ec->bac", edge_grad, displacement)
 

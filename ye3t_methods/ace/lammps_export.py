@@ -13,7 +13,7 @@ import tempfile
 from ye3t.couplings import (
     compile_execution_plan,
     compile_scalar_ace_coordinate,
-    count as count_couplings,
+    plan as plan_couplings,
     execution_plan_from_repeated_angular_blocks,
     normalize_compact_label,
 )
@@ -24,12 +24,12 @@ from ye3t.execution_plan import (
     YE3TSourceRealization,
 )
 
-from ye3t_methods.atomistic.ace.linear_ace import (
+from ye3t_methods.ace.linear_ace import (
     _bundle_to_yace_functions,
     _validate_bundle_ordinary_scalar_catalogue,
     export_scalar_bundle_to_yace,
 )
-from ye3t_methods.atomistic.ace.yace import read_yace
+from ye3t_methods.ace.yace import read_yace
 
 
 _ENCODING = "ye3t_sorted_json_indent2_lf_v1"
@@ -157,7 +157,7 @@ def _selected_scalar_catalogue(source, profile_id):
     )
 
 
-def compile_ordinary_scalar_catalogue(source, profile_id=None, progress=None):
+def compile_ordinary_scalar_catalogue(source, profile_id=None, progress=None, *, _membership_plans=None):
     """Compile one ordered scalar catalogue with YE3T-owned coordinates.
 
     Purpose:
@@ -193,7 +193,7 @@ def compile_ordinary_scalar_catalogue(source, profile_id=None, progress=None):
     compiler = dict(source.get("compiler", {}))
     compiler.update(selection.get("compiler", {}))
     rows = []
-    multiplicity_reports = {}
+    membership_plans = {} if _membership_plans is None else _membership_plans
     normalized_labels = []
     for index, source_row in enumerate(rows_source, start=1):
         feature_id = str(source_row["feature_id"])
@@ -217,17 +217,18 @@ def compile_ordinary_scalar_catalogue(source, profile_id=None, progress=None):
                 int(label.L_R),
                 str(label.tree_type),
             )
-            multiplicity_report = multiplicity_reports.get(membership_key)
+            multiplicity_report = membership_plans.get(membership_key)
             if multiplicity_report is None:
-                multiplicity_report = count_couplings(
+                multiplicity_report = plan_couplings(
                     content=tuple(label.n_tuple),
                     input_Ls=tuple(label.l_tuple),
                     target_L=int(label.L_R),
                     target_permutation="trivial",
                     carrier="ACE_density",
                     tree_schedule=str(label.tree_type),
+                    work_policy="no_coefficients",
                 )
-                multiplicity_reports[membership_key] = multiplicity_report
+                membership_plans[membership_key] = multiplicity_report
         compilation = compile_scalar_ace_coordinate(
             label,
             multiplicity_report=multiplicity_report,

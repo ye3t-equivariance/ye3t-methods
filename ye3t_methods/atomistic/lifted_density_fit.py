@@ -184,7 +184,7 @@ def _A_s_feature_position_jacobian_from_batched_vjp(total_features, flat_pos, *,
     """Return ``dF/dx`` using the same batched-VJP pattern as linear ACE.
 
     This mirrors the ordinary ACE normal-equation path in
-    ``ye3t_methods.atomistic.ace.linear_ace``: seed multiple feature adjoints at once with
+    ``ye3t_methods.ace.linear_ace``: seed multiple feature adjoints at once with
     ``is_grads_batched=True`` and stream chunks of the feature-position
     Jacobian.  It is still an autograd path for A_s; analytic edge/site-basis
     derivatives are intentionally left as the next speed tier.

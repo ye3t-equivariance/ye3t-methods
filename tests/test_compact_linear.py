@@ -5,7 +5,7 @@ from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 
 from ye3t_methods import Basis, LinearModel
-from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarCalculator, LinearACEScalarModelBundle
+from ye3t_methods.ace.linear_ace import LinearACEScalarCalculator, LinearACEScalarModelBundle
 
 
 def _density_basis():
@@ -77,6 +77,54 @@ def test_density_fit_save_load_ase_and_label_identity(tmp_path, monkeypatch):
     inference = training[0].copy()
     inference.calc = loaded.ase_calculator()
     np.testing.assert_allclose(inference.get_forces(), training[0].get_forces(), atol=1e-8)
+
+
+@pytest.mark.parametrize("historical_module", [
+    b"ye3t_ace.ace.linear_ace",
+    b"ye3t_ace.linear_ace",
+    b"ye3t_methods.atomistic.ace.linear_ace",
+])
+def test_legacy_pickle_namespace_preserves_linear_bundle(tmp_path, historical_module):
+    from zipfile import ZipFile
+
+    from ye3t_methods.ace.linear_ace import (
+        load_linear_ace_ase_bundle, save_linear_ace_ase_bundle,
+    )
+
+    basis = _density_basis()
+    descriptor = basis._descriptor
+    bundle = LinearACEScalarModelBundle(
+        settings=descriptor.settings, site_basis_config=descriptor.site_basis_config,
+        descriptor_specs=descriptor.descriptor_specs, weight=np.array([0.7]),
+        bias=-0.2, basis_mode=None, fit_method="manufactured",
+    )
+    canonical = save_linear_ace_ase_bundle(bundle, tmp_path / "canonical.pt",
+                                           cutoff=basis.cutoff, type_map={"Cu": 0})
+    historical = tmp_path / "historical.pt"
+    canonical_module = b"ye3t_methods.ace.linear_ace"
+    with ZipFile(canonical) as source, ZipFile(historical, "w") as destination:
+        for entry in source.infolist():
+            data = source.read(entry)
+            if entry.filename.endswith("/data.pkl"):
+                class_path = b"c" + canonical_module + b"\nLinearACEScalarModelBundle\n"
+                assert data.count(class_path) == 1
+                data = data.replace(class_path, b"c" + historical_module +
+                                    b"\nLinearACEScalarModelBundle\n")
+            destination.writestr(entry, data)
+    new, cutoff, types, refs = load_linear_ace_ase_bundle(canonical)
+    old, legacy_cutoff, legacy_types, legacy_refs = load_linear_ace_ase_bundle(historical)
+    assert type(old) is type(new) is LinearACEScalarModelBundle
+    assert (legacy_cutoff, legacy_types, legacy_refs) == (cutoff, types, refs)
+    np.testing.assert_array_equal(old.weight, new.weight)
+    assert old.bias == new.bias == bundle.bias
+    atoms = Atoms("Cu2", positions=[[0., 0., 0.], [1.6, .1, .2]],
+                  cell=[8, 8, 8], pbc=True)
+    results = []
+    for model in (old, new):
+        atoms.calc = LinearACEScalarCalculator(model, cutoff, types)
+        results.append((atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress()))
+    for legacy_result, new_result in zip(*results, strict=True):
+        np.testing.assert_array_equal(legacy_result, new_result)
 
 
 def test_density_sklearn_lasso_and_ard_uncertainty_survive_reload(tmp_path):

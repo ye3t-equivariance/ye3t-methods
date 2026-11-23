@@ -1901,7 +1901,7 @@ class YE3TCompiledArtifactCalculator(Calculator):
     def __init__(self, model, *, cutoff, type_map, dtype=torch.float64,
                  device=None, reference_energies=None, **kwargs):
         super().__init__(**kwargs)
-        from ye3t_methods.atomistic.ace.linear_ace import _normalize_reference_energies
+        from ye3t_methods.ace.linear_ace import _normalize_reference_energies
 
         self.device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
@@ -1920,7 +1920,7 @@ class YE3TCompiledArtifactCalculator(Calculator):
     def calculate(self, atoms=None, properties=("energy", "forces"),
                   system_changes=all_changes):
         super().calculate(atoms, properties, system_changes)
-        from ye3t_methods.atomistic.ace.linear_ace import _reference_energy_offset_from_atoms
+        from ye3t_methods.ace.linear_ace import _reference_energy_offset_from_atoms
         from ye3t_methods.atomistic.equivariant_calc.neighbors import neighbor_data_from_ase_atoms
 
         neighbor_data = neighbor_data_from_ase_atoms(atoms, self.cutoff, self.type_map)

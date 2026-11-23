@@ -140,7 +140,7 @@ def test_selected_design_requires_full_rank_periodic_cell():
 
 def test_auto_export_requires_exact_saved_coefficients():
     from copy import deepcopy
-    from ye3t_methods.atomistic.ace.lammps_export import _compiler_coordinate, _stable_hash
+    from ye3t_methods.ace.lammps_export import _compiler_coordinate, _stable_hash
     model = LinearModel.read(ARCHIVE)
     catalogue = model._fitted["ordinary_descriptor"].metadata["ordinary_scalar_catalogue"]
     row = deepcopy(catalogue["rows"][0])

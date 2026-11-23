@@ -17,7 +17,7 @@ import optimize_cached as study
 from ye3t.couplings import normalize_compact_label
 from ye3t.couplings.tagged_cauchy import _stable_free_moment_matrix
 from ye3t_methods.atomistic import YE3TDescriptors, YE3TRepresentation
-from ye3t_methods.atomistic.ace.linear_ace import load_xyz_structures
+from ye3t_methods.ace.linear_ace import load_xyz_structures
 from ye3t_methods.atomistic.equivariant_calc import (
     ACECovariantEvaluator,
     neighbor_data_from_ase_atoms,

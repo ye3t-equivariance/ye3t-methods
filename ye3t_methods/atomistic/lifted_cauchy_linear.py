@@ -2477,7 +2477,7 @@ class _OrdinaryLiftedCauchyLinearModel:
 
     def _get_ordinary_calculator(self):
         if self._ordinary_calculator is None:
-            from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarCalculator
+            from ye3t_methods.ace.linear_ace import LinearACEScalarCalculator
 
             self._ordinary_calculator = LinearACEScalarCalculator(
                 self.ordinary_bundle,
@@ -4875,7 +4875,7 @@ def solve_ordinary_lifted_cauchy_normal_equations(
     lifted_fit_weight = fit_flat[ordinary_count : ordinary_count + lifted_count]
     total_bias = float(flat[-1])
 
-    from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarModelBundle
+    from ye3t_methods.ace.linear_ace import LinearACEScalarModelBundle
 
     ordinary_bundle = LinearACEScalarModelBundle(
         settings=ordinary_descriptor.settings,
@@ -5101,7 +5101,7 @@ def build_ordinary_lifted_cauchy_regression_problem(
         raise ValueError(
             "The frozen joint Task 56 objective requires energy_weight=force_weight=1."
         )
-    from ye3t_methods.atomistic.ace.linear_ace import build_linear_ace_regression_problem
+    from ye3t_methods.ace.linear_ace import build_linear_ace_regression_problem
 
     ordinary_design, ordinary_target, ordinary_metadata = (
         build_linear_ace_regression_problem(
@@ -5271,7 +5271,7 @@ def solve_ordinary_lifted_cauchy_regression_problem(
         - np.dot(ordinary_mean, ordinary_weight)
         - np.dot(lifted_mean, lifted_fit_weight)
     )
-    from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarModelBundle
+    from ye3t_methods.ace.linear_ace import LinearACEScalarModelBundle
 
     ordinary_bundle = LinearACEScalarModelBundle(
         settings=ordinary_descriptor.settings,

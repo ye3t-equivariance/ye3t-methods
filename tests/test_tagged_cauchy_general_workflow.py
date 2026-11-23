@@ -13,7 +13,7 @@ import torch
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 
-from ye3t_methods.atomistic.ace.descriptors import YE3TDescriptors, YE3TModel
+from ye3t_methods.ace.descriptors import YE3TDescriptors, YE3TModel
 from ye3t_methods.atomistic.representations import YE3TRepresentation
 from ye3t_methods.atomistic.reference_potentials import (
     evaluate_zbl_reference, evaluate_lammps_zbl_reference, lammps_zbl_reference_config,

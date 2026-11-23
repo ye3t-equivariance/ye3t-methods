@@ -16,7 +16,7 @@ from ye3t_methods import LinearModel
 
 fixtures = Path(__file__).with_name("fixtures")
 workflow = Path(os.environ.get("YE3T_WORKFLOW_ROOT", "~/ye3t-workflows")).expanduser()
-config = {
+cfg_ye3t = config = {
     "metadata": {"schema": "ye3t_config_v1", "name": "saved_tagged_export", "status": "stable",
                  "structure": str(fixtures / "ni_validation.extxyz"),
                  "output_directory": str(workflow / 'quickstart_linear/ni_lammps')},

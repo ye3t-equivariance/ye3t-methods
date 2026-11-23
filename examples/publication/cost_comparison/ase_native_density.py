@@ -10,7 +10,7 @@ from ye3t_methods.atomistic.yace_native import YE3TYACENativeCalculator
 
 
 example_root = Path(__file__).resolve().parent
-config = {
+cfg_ye3t = config = {
     "metadata": {
         "schema": "ye3t_config_v1", "name": "paper_li_density_native_ase",
         "status": "stable",

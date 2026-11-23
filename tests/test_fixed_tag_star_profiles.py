@@ -52,7 +52,7 @@ def test_profile_a_values_exact_absence_and_position_derivatives(owner, monkeypa
     Basis = import_module(owner+".linear").Basis
     representation, config, runtime = _inputs("A")
     if owner == "ye3t_ace":
-        # The compatibility package's legacy radial parser uses a global cutoff.
+        # Experimental ACE's legacy radial parser uses a global cutoff.
         # Its source profile and coefficient inventory must still be propagated.
         config["single_factors"]["radial"] = {"family": "shifted_jacobi", "cutoff_A": 4.5}
     monkeypatch.setenv("YE3T_CACHE_MODE", "off")
@@ -165,6 +165,9 @@ def test_profiles_native_values_derivatives_and_saved_model(owner, profile, monk
     monkeypatch.setenv("YE3T_CACHE_DIR", str(tmp_path / "cache"))
     basis = linear.Basis.from_config(config, representation=representation, runtime=runtime)
     if profile == "B_mixed":
+        initial = basis.catalogue.counts()["by_component"]["main"]
+        assert initial["coefficient_materialization_performed"] is False
+        basis.catalogue.plan().resolve_physical_image()
         inventory = basis.catalogue.counts()["by_component"]["main"]["independent_inventory"]
         assert inventory["rule"] == "exact_source_image_ldl_v1"
     atoms = Atoms("Ni5", positions=((0, 0, 0), (1.2, 0.1, 0.2), (-0.2, 1.4, 0.3),

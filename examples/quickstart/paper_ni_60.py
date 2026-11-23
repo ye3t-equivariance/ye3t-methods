@@ -15,7 +15,7 @@ from ye3t_methods.atomistic.yace_native import YE3TYACENativeCalculator
 
 
 paper = Path(__file__).resolve().parents[1] / "publication" / "cost_comparison"
-config = {
+cfg_ye3t = config = {
     "metadata": {
         "schema": "ye3t_config_v1", "name": "paper_ni_60", "status": "stable",
         "system": {"element": "Ni", "lattice": "fcc", "lattice_parameter_A": 3.508,

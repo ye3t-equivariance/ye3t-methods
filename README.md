@@ -3,8 +3,9 @@
 `ye3t-methods` provides fixed-feature linear atomistic models using the
 separate `ye3t` representation compiler. Its import name is `ye3t_methods`.
 Energies, forces, and ASE stress use eV, eV/Å, and eV/Å³. The package includes
-the `ye3t_ace` import shim for compatible saved linear models. New workflows
-use `ye3t_methods.Basis` and `LinearModel`.
+scoped readers for compatible historical Torch bundles. New workflows use
+`ye3t_methods.Basis` and `LinearModel`. ACE utilities live under
+`ye3t_methods.ace`.
 
 ## Installation
 
@@ -154,10 +155,10 @@ example. Its config supplies the saved source, paper loss weights, training
 data, and output paths. The 60- and 149-column models are in the same
 directory. A refit writes a new Torch ASE archive; changed coefficients
 require a new native plan for LAMMPS export.
-Model code imports from `ye3t_methods`; the `ye3t_ace` import shim reads
-models saved under the historical module name. Do not install the separate
-`ye3t-ace` distribution alongside `ye3t-methods` in
-one environment, because both supply that saved-model import path.
+Methods readers resolve historical Torch class names during bundle loading.
+Load these pickle-based bundles only from trusted sources. The separate
+`ye3t-ace` distribution owns the `ye3t_ace` package and can share an
+environment with Methods.
 The tagged compiler's exact coefficient materialization uses SymPy, so SymPy
 is a base dependency here even though `ye3t` offers it as a reference extra.
 

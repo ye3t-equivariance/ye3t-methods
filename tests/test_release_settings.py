@@ -2,7 +2,7 @@
 
 import pytest
 
-from ye3t_methods.atomistic.ace.descriptors import ACEDescriptor, YE3TDescriptors
+from ye3t_methods.ace.descriptors import ACEDescriptor, YE3TDescriptors
 from ye3t_methods.atomistic.equivariant_calc.descriptor_sets import DescriptorGenerationSettings
 from ye3t_methods.atomistic.equivariant_calc.site_basis_serialization import (
     deserialize_site_basis_config,

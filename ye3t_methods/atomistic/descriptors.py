@@ -1,3 +1,3 @@
 """Compatibility exports for the linear ACE descriptor API."""
 
-from .ace.descriptors import *
+from ye3t_methods.ace.descriptors import *

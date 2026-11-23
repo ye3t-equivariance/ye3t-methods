@@ -11,6 +11,8 @@ from ye3t import YE3TRepresentation
 @pytest.mark.parametrize("package", ["ye3t_methods", "ye3t_ace"])
 @pytest.mark.parametrize("kind", ["density", "tagged", "shell_density"])
 def test_presets_resolve_and_survive_serialization(package, kind):
+    if package == "ye3t_ace":
+        pytest.importorskip(package)
     module = importlib.import_module(package + ".config")
     config = module.preset_config(kind, species=["Ni"], cutoff_A=4.8)
     restored = json.loads(json.dumps(config))
@@ -48,6 +50,8 @@ def test_multispecies_preset_edits_do_not_alias_defaults():
 @pytest.mark.parametrize("package", ["ye3t_methods", "ye3t_ace"])
 def test_rank_aligned_lists_and_rank_maps_have_one_resolved_meaning(package):
     from copy import deepcopy
+    if package == "ye3t_ace":
+        pytest.importorskip(package)
     module = importlib.import_module(package + ".config")
     mapping = module.preset_config("tagged", species=["Cu", "Ni"], cutoff_A=4.8)
     sequence = deepcopy(mapping)
@@ -67,7 +71,8 @@ def test_rank_aligned_lists_and_rank_maps_have_one_resolved_meaning(package):
 
 def test_preset_consumers_share_identical_input_semantics():
     from ye3t_methods.config import preset_config
-    from ye3t_ace.config import preset_config as ace_preset_config
+    ace_preset_config = pytest.importorskip("ye3t_ace.config").preset_config
+    assert ace_preset_config is not preset_config
 
     for kind in ("density", "tagged", "shell_density"):
         assert preset_config(kind, species=["Cu", "Ni"], cutoff_A=5.0) == ace_preset_config(
@@ -91,8 +96,9 @@ def test_presets_evaluate_the_same_rank_four_basis_across_consumers(kind):
     import numpy as np
     from ase import Atoms
     from ye3t_methods import Basis
-    from ye3t_ace.linear import Basis as ACEBasis
     from ye3t_methods.config import preset_config
+    ACEBasis = pytest.importorskip("ye3t_ace.linear").Basis
+    assert ACEBasis is not Basis
 
     config = preset_config(kind, species=["Ni"], cutoff_A=4.8)
     rep = YE3TRepresentation.from_config(config["representation"])
@@ -112,9 +118,10 @@ def test_pair_source_inputs_reach_both_consumer_evaluators(kind):
     from copy import deepcopy
     import numpy as np
     from ye3t_methods import Basis
-    from ye3t_ace.linear import Basis as ACEBasis
     from test_linear_pair_config import config as pair_config, atoms_fixture
     from test_shell_linear import config as shell_config
+    ACEBasis = pytest.importorskip("ye3t_ace.linear").Basis
+    assert ACEBasis is not Basis
 
     config = pair_config() if kind == "tagged" else shell_config(ranks=(2, 4), shells=2)
     if kind == "shell_density":
@@ -147,6 +154,8 @@ def test_shell_fit_cache_separates_changed_pair_cutoffs(package, tmp_path):
     from test_shell_linear import config as shell_config
     from test_linear_pair_config import atoms_fixture
 
+    if package == "ye3t_ace":
+        pytest.importorskip(package)
     public = importlib.import_module(package + ".linear")
     shell = importlib.import_module(package + ".shell_linear")
     config = shell_config(ranks=(2, 4), shells=2)

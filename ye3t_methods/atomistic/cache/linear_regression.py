@@ -262,9 +262,14 @@ def _persist_directory(final, build, validate_existing):
     lock = final.parent / (final.name + ".lock")
     with _LinearCacheLock(lock):
         if final.exists():
+            invalid = False
             try:
                 validate_existing()
             except LinearCacheValidationError:
+                invalid = True
+            if invalid:
+                # Leave the exception handler before releasing the old entry;
+                # its traceback may retain validation-owned memory maps.
                 quarantine = final.with_name(
                     final.name + ".invalid." + uuid.uuid4().hex
                 )

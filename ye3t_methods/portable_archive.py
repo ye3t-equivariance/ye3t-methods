@@ -20,7 +20,7 @@ from ase.calculators.mixing import SumCalculator
 from ye3t.couplings import normalize_compact_label
 from ye3t.execution_plan import compile_tagged_moment_execution_portfolio
 from ye3t_methods.atomistic import YE3TDescriptors, YE3TRepresentation
-from ye3t_methods.atomistic.ace.linear_ace import (
+from ye3t_methods.ace.linear_ace import (
     LinearACEScalarCalculator, LinearACEScalarModelBundle, _linear_ace_geometry_row,
 )
 from ye3t_methods.atomistic.reference_potentials import YE3TZBLCalculator
@@ -627,8 +627,8 @@ def portable_torch_calculator(record, neighbors="auto", **kwargs):
 
 def export_portable_lammps(record, directory, *, auto_plan=True):
     """Export the current readout and its ZBL overlay for native execution."""
-    from .atomistic.ace.linear_ace import export_scalar_bundle_to_yace
-    from .atomistic.ace.lammps_export import export_scalar_bundle_to_lammps
+    from .ace.linear_ace import export_scalar_bundle_to_yace
+    from .ace.lammps_export import export_scalar_bundle_to_lammps
     from .atomistic.tagged_cauchy_linear import export_tagged_model, export_tagged_composite_model
 
     destination = Path(directory)

@@ -19,7 +19,7 @@ def test_recommended_quickstart_uses_visible_public_contract(path):
     tree = ast.parse(text)
     configs = [node.value for node in tree.body
                if isinstance(node, ast.Assign)
-               and any(isinstance(target, ast.Name) and target.id == "config"
+               and any(isinstance(target, ast.Name) and target.id == "cfg_ye3t"
                        for target in node.targets)
                and isinstance(node.value, ast.Dict)]
     assert len(configs) == 1, name

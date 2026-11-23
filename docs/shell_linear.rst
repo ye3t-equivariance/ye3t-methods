@@ -75,6 +75,16 @@ contains the unfiltered density, so adding it as an independent role is
 rejected before coefficient construction. The optional background setting
 preserves the configured radial family and derivatives.
 
+``basis.catalogue.role_block_partitions_by_rank`` selects retained shell
+occupancies separately from ``channel_block_partitions_by_rank``. For rank
+four with two Gaussian shells, ``[[2, 1]]`` selects occupancies
+``(2, 1; 1)`` and ``(1, 2; 1)``. The last entry is the background.
+Without the background, choose a partition of four such as ``[[2, 2]]``.
+Shorter retained partitions are padded with zeros before applying the full
+:math:`S_q` shell action. The executable
+``examples/quickstart/gaussian_shell_role_catalogue.py`` compares exact
+screening, independent coordinates and matrix columns through rank four.
+
 Fitting and evaluation
 ----------------------
 

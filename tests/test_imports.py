@@ -14,90 +14,81 @@ def test_stable_public_import_is_available():
     assert not (package / "phi_graph.py").exists()
 
 
-def test_public_import_is_independent_of_a_preloaded_old_provider(tmp_path):
-    import os
-    import subprocess
+def test_methods_owns_canonical_ace_without_historical_alias():
     import sys
     from pathlib import Path
 
-    old_package = tmp_path / "ye3t_ace"
-    old_package.mkdir()
-    (old_package / "__init__.py").write_text("OLD_PROVIDER = True\n")
-    current_root = Path(__file__).resolve().parents[1]
-    environment = os.environ.copy()
-    environment["PYTHONPATH"] = os.pathsep.join((
-        str(tmp_path), str(current_root), environment.get("PYTHONPATH", ""),
-    ))
-    preloaded = subprocess.run(
-        [sys.executable, "-c", (
-            "import ye3t_ace, ye3t_methods; "
-            "print(ye3t_methods.Basis.__module__)"
-        )],
-        cwd=tmp_path, env=environment, capture_output=True, text=True,
-    )
-    assert preloaded.returncode == 0, preloaded.stderr
-    assert preloaded.stdout.strip() == "ye3t_methods.linear"
-    reader = subprocess.run(
-        [sys.executable, "-c", (
-            "from ye3t_methods._saved_model_compat import ensure_saved_model_imports; "
-            "ensure_saved_model_imports(); import ye3t_ace; print(ye3t_ace.__file__)"
-        )],
-        cwd=tmp_path, env=environment, capture_output=True, text=True,
-    )
-    assert reader.returncode == 0, reader.stderr
-    assert Path(reader.stdout.strip()).resolve() == (
-        current_root / "ye3t_ace" / "__init__.py"
-    )
+    import ye3t_methods
+    from ye3t_methods.ace.linear_ace import LinearACEScalarModelBundle
 
+    package = Path(ye3t_methods.__file__).resolve().parent
+    assert LinearACEScalarModelBundle.__module__ == "ye3t_methods.ace.linear_ace"
+    assert ye3t_methods.LinearACEScalarModelBundle is LinearACEScalarModelBundle
+    if (package.parent / "pyproject.toml").is_file():
+        assert not (package.parent / "ye3t_ace" / "__init__.py").is_file()
+    assert all(not name.startswith("ye3t_methods.atomistic.ace.") for name in sys.modules)
 
-def test_saved_model_shim_resolves_to_current_implementation(tmp_path):
+def test_separate_ace_provider_survives_historical_methods_reader(tmp_path):
+    import importlib.util
     import os
+    from pathlib import Path
     import subprocess
     import sys
-    from pathlib import Path
+    from textwrap import dedent
+    from zipfile import ZipFile
 
-    current_root = Path(__file__).resolve().parents[1]
-    environment = os.environ.copy()
-    environment["PYTHONPATH"] = os.pathsep.join((
-        str(current_root), environment.get("PYTHONPATH", ""),
-    ))
-    result = subprocess.run(
-        [sys.executable, "-c", (
-            "import ye3t_ace; "
-            "from ye3t_ace.ace.linear_ace import LinearACEScalarModelBundle as old; "
-            "from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarModelBundle as new; "
-            "print(ye3t_ace.__file__); print(old is new)"
-        )],
-        cwd=tmp_path, env=environment, capture_output=True, text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    origin, identity = result.stdout.strip().splitlines()
-    assert Path(origin).resolve() == current_root / "ye3t_ace" / "__init__.py"
-    assert identity == "True"
+    import pytest
+    import torch
+    from ye3t_methods.ace.linear_ace import LinearACEScalarModelBundle
 
+    root = Path(__file__).resolve().parents[1]
+    ace_source = root.parent / "ye3t-ace"
+    if not (ace_source / "ye3t_ace" / "__init__.py").is_file():
+        if importlib.util.find_spec("ye3t_ace") is None:
+            pytest.skip("Cross-distribution check requires the separate ye3t-ace distribution.")
+    original = tmp_path / "new.pt"
+    historical = tmp_path / "old.pt"
+    torch.save(LinearACEScalarModelBundle, original)
+    with ZipFile(original) as source, ZipFile(historical, "w") as destination:
+        for entry in source.infolist():
+            data = source.read(entry)
+            if entry.filename.endswith("/data.pkl"):
+                name = b"cye3t_methods.ace.linear_ace\nLinearACEScalarModelBundle\n"
+                assert data.count(name) == 1
+                data = data.replace(name, b"cye3t_ace.ace.linear_ace\nLinearACEScalarModelBundle\n")
+            destination.writestr(entry, data)
+    program = dedent("""
+        import pathlib
+        import sys
 
-def test_saved_model_reader_rejects_preloaded_foreign_provider(tmp_path):
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
+        import ye3t_methods
+        from ye3t_methods.ace.linear_ace import LinearACEScalarModelBundle
+        from ye3t_methods._saved_model_compat import load_saved_model
 
-    old_package = tmp_path / "ye3t_ace"
-    old_package.mkdir()
-    (old_package / "__init__.py").write_text("OLD_PROVIDER = True\n")
-    current_root = Path(__file__).resolve().parents[1]
-    environment = os.environ.copy()
-    environment["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(current_root)))
-    result = subprocess.run(
-        [sys.executable, "-c", (
-            "import ye3t_ace; "
-            "from ye3t_methods._saved_model_compat import ensure_saved_model_imports; "
-            "ensure_saved_model_imports()"
-        )],
-        cwd=tmp_path, env=environment, capture_output=True, text=True,
-    )
-    assert result.returncode != 0
-    assert "A different ye3t_ace package was already imported" in result.stderr
+        assert "ye3t_ace" not in sys.modules
+        if sys.argv[2] == "before":
+            import ye3t_ace
+            original = ye3t_ace
+        finders = tuple(sys.meta_path)
+        assert load_saved_model(sys.argv[1]) is LinearACEScalarModelBundle
+        assert tuple(sys.meta_path) == finders
+        if sys.argv[2] == "after":
+            assert "ye3t_ace" not in sys.modules
+            import ye3t_ace
+            original = ye3t_ace
+        assert sys.modules["ye3t_ace"] is original
+        assert pathlib.Path(ye3t_ace.__file__).parent.name == "ye3t_ace"
+        assert pathlib.Path(ye3t_methods.__file__).parent.name == "ye3t_methods"
+        from ye3t_ace.linear_ace import LinearACEScalarModelBundle as ExperimentalBundle
+        assert ExperimentalBundle is not LinearACEScalarModelBundle
+    """)
+    environment = dict(os.environ, PYTHONPATH=os.pathsep.join((
+        str(root), str(ace_source), os.environ.get("PYTHONPATH", ""))))
+    for order in ("before", "after"):
+        result = subprocess.run([sys.executable, "-B", "-c", program, str(historical), order],
+                                cwd=tmp_path, env=environment, capture_output=True,
+                                text=True, timeout=45)
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_base_import_does_not_require_optional_extras(tmp_path):

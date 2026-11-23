@@ -1,5 +1,13 @@
 # Linear fitting with your own structures
 
+Each script exposes its complete editable settings in `cfg_ye3t`. The fit
+quickstarts call `basis.catalogue.plan().preflight_counts()` before fitting
+and print the physical count status, exact count when available, and upper
+bound when the compiler can establish one. A catalogue can have unresolved
+physical independence even when its candidate coupling paths are available.
+Use `preflight_counts(kind="abstract")` to inspect the formal count.
+The fit or descriptor evaluation explicitly requests construction.
+
 Use `multispecies_tagged_fit.py` for H/C/O/S/K data, or edit its visible species,
 catalogue and target fields for another system. It contains the complete
 seven-section configuration. Energies are in eV and forces in eV/Angstrom.
@@ -85,7 +93,11 @@ background for supported pooled scalar shifted-Jacobi sources.
 For ordinary density using the same shifted-Jacobi radial family, replace
 `basis.tensor_product` with `{"kind": "density"}`. This is the shared compiler's
 zero-retained-tag realization, and exports through the same YE3T CPU pair
-style. `shell_density_fit.py` demonstrates shell fitting, saved models and ASE;
+style. `gaussian_shell_role_catalogue.py` screens a rank-one-through-four
+catalogue and compares independent coordinates with evaluated columns.
+Toggle the Gaussian background to compare two retained shells with and
+without an unfiltered fixed role.
+`shell_density_fit.py` demonstrates shell fitting, saved models and ASE;
 shell LAMMPS deployment remains unavailable. `sklearn_fit.py` demonstrates an
 optional supplied linear scikit-learn estimator.
 

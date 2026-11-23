@@ -1,7 +1,7 @@
 """Streamed sufficient-statistics ridge fitter for tagged Cauchy models (WP4).
 
 Mirrors the streaming pattern of the ordinary Ta linear workflow
-(``ye3t_methods.atomistic.ace.linear_ace._build_structure_balanced_scaled_problem_streaming``
+(``ye3t_methods.ace.linear_ace._build_structure_balanced_scaled_problem_streaming``
 / ``_solve_structure_balanced_scaled_ridge_from_normal``: two passes, a
 symmetrized float64 Gram accumulated one structure at a time, an unpenalized
 offset block, extreme-eigenvalue conditioning) but is written fresh here

@@ -21,7 +21,7 @@ dev = ["pytest", "build", "wheel", "sympy"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["ye3t_methods*", "ye3t_ace*"]
+include = ["ye3t_methods*"]
 
 [tool.setuptools.package-data]
 "ye3t_methods.atomistic" = ["py.typed"]

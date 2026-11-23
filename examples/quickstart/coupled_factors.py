@@ -8,11 +8,11 @@ visible. An atomistic source must also define factor ordering and derivatives.
 
 import torch
 
-from ye3t import YE3TRepresentation, couplings
+from ye3t import YE3TRepresentation
 from ye3t_methods import Basis
 
 
-config = {
+cfg_ye3t = config = {
     "metadata": {"schema": "ye3t_config_v1", "name": "coupled_factors",
                  "status": "experimental",
                  "factor_values": [[[[0.2, 0.3, -0.5]], [[0.7, -0.1, 0.4]], [[0.1, 0.9, -0.2]]]]},
@@ -36,9 +36,10 @@ config = {
                           "block_rotation": {"policy": "all_valid"}},
     },
     "runtime": {"device": "cpu", "dtype": "complex128",
+                "construction": {"backend": "auto"},
                 "magnetic_basis": "complex_condon_shortley"},
     "model": {}, "targets": {},
-    "validation": {"checks": ["exact_count", "artifact_hash",
+    "validation": {"checks": ["exact_abstract_count",
                               "factor_permutation", "rotation", "parity"]},
 }
 
@@ -46,11 +47,7 @@ config = {
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation,
                           runtime=config["runtime"])
-report = couplings.count(basis.coupling_request())
-compiled = couplings.compile(couplings.plan(report))
-execution_plan = couplings.lower_ordered_role_cauchy_execution_plan(compiled)
-basis = Basis.from_config(config["basis"], representation=representation,
-                          runtime=config["runtime"], compiled_plan=execution_plan)
+report = basis.catalogue.counts()
 
 factors = torch.tensor(
     config["metadata"]["factor_values"],
@@ -59,8 +56,7 @@ factors = torch.tensor(
 )
 features = basis.create_factors(factors)
 
-print("independent coupling paths", len(basis.labels))
-print("catalogue paths", basis.catalogue.counts()["multiplet_count"])
+print("abstract multiplicity count", report["count"])
 print("coupled (batch,a,t,M) shape", tuple(features.shape))
 print("factor evaluation available", basis.resolution.capability_report["factor_evaluation_available"])
 print("first label", basis.labels[0])

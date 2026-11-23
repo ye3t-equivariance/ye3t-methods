@@ -1537,7 +1537,7 @@ class CYFactorProductEvaluator:
         profile["edge_vectors_seconds"] = float(time.perf_counter() - start)
 
         start = time.perf_counter()
-        compiled = self.evaluator._compile_descriptors(descriptors)
+        compiled = self.evaluator._compile_descriptors(descriptors, explicit_rows=True)
         profile["compile_lookup_seconds"] = float(time.perf_counter() - start)
 
         start = time.perf_counter()

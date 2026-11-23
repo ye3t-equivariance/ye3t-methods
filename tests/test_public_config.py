@@ -522,7 +522,7 @@ def test_configured_ordinary_native_matscipy_policy():
 
 
 def test_configured_density_stress_fit_matches_six_periodic_strain_differences(tmp_path):
-    from ye3t_methods.atomistic.ace.yace import read_yace
+    from ye3t_methods.ace.yace import read_yace
     rep, config, runtime = _config()
     config["single_factors"]["species"] = ["Ni"]
     config["catalogue"] = {
@@ -633,7 +633,7 @@ def test_configured_density_stress_fit_matches_six_periodic_strain_differences(t
         saved = configured.write(tmp_path / ("density_stress_" + solver + ".pt"))
         restored = LinearModel.read(saved)
         if solver == "lasso":
-            from ye3t_methods.atomistic.ace.linear_ace import (
+            from ye3t_methods.ace.linear_ace import (
                 load_linear_ace_ase_bundle, save_linear_ace_ase_bundle,
             )
             original_e0 = configured.reference_energies["Ni"]
@@ -763,7 +763,7 @@ def test_configured_density_fits_independent_species_offsets_and_preserves_fixed
                                                "fit_E0": True}},
             })
 def test_density_angular_stress_rows_match_each_feature_strain_difference():
-    from ye3t_methods.atomistic.ace.linear_ace import build_linear_ace_normal_equations
+    from ye3t_methods.ace.linear_ace import build_linear_ace_normal_equations
     from ye3t_methods.atomistic.equivariant_calc import ACECovariantEvaluator, neighbor_data_from_ase_atoms
     from ye3t_methods.atomistic.equivariant_calc.cy_factor_product import CYFactorProductEvaluator
 
@@ -900,7 +900,7 @@ def test_density_angular_stress_rows_match_each_feature_strain_difference():
 def test_configured_ordinary_pace_reference_inventory_and_parity():
     from ye3t.core.basis.validation import iter_canonical_leaf_labelings
     from ye3t.couplings import count, normalize_compact_label
-    from ye3t_methods.atomistic.ace.catalogue_selection import resolve_ordinary_scalar_catalogues
+    from ye3t_methods.ace.catalogue_selection import resolve_ordinary_scalar_catalogues
 
     rep = YE3TRepresentation.from_config({
         "group": "O3", "ranks": [3],
@@ -982,7 +982,7 @@ def test_fixed_embedding_channels_and_capacity_are_physical():
 
 def test_rank_one_fixed_embedding_materializes_and_replays_physical_rows(tmp_path):
     from ye3t.core.labels import SingleChannelLabel
-    from ye3t_methods.atomistic.ace.linear_ace import (
+    from ye3t_methods.ace.linear_ace import (
         load_linear_ace_ase_bundle, save_linear_ace_ase_bundle,
     )
     from ye3t_methods.atomistic.equivariant_calc import SiteBasisV2, neighbor_data_from_ase_atoms
@@ -1204,7 +1204,7 @@ def test_rank_two_physical_eta_partitions_bind_compiler_before_products():
 
 
 def test_multirank_physical_eta_prefix_identity_fit_and_replay(tmp_path):
-    from ye3t_methods.atomistic.ace.linear_ace import (
+    from ye3t_methods.ace.linear_ace import (
         load_linear_ace_ase_bundle, save_linear_ace_ase_bundle,
     )
 
@@ -1227,7 +1227,7 @@ def test_multirank_physical_eta_prefix_identity_fit_and_replay(tmp_path):
                   cell=((7.0, 0.1, 0.0), (0.0, 7.1, 0.2), (0.1, 0.0, 7.2)), pbc=True)
     rows = basis.create(atoms)
     assert rows.shape == (3, 24)
-    from ye3t_methods.atomistic.ace.linear_ace import linear_ace_fit_preflight
+    from ye3t_methods.ace.linear_ace import linear_ace_fit_preflight
     bindings = tuple((row["compiler_content_id"],
                       row["chemical"]["chemical_index"], row["native_pace_n"])
                      for row in resolved["physical_eta_by_center"]["Ni"])
@@ -1378,7 +1378,7 @@ def test_rank_three_repeated_physical_eta_keeps_compiler_partition():
 
 
 def test_ordinary_catalogue_selects_only_explicit_noncontiguous_content_ids():
-    from ye3t_methods.atomistic.ace.catalogue_selection import resolve_ordinary_scalar_catalogues
+    from ye3t_methods.ace.catalogue_selection import resolve_ordinary_scalar_catalogues
 
     request = {
         "tensor_orders": (1,),
@@ -1639,15 +1639,21 @@ def test_single_species_tagged_config_materializes_compiler_image(monkeypatch, t
                "cache": {"mode": "auto"}, "dtype": "float64", "device": "cpu"}
     monkeypatch.setenv("YE3T_CACHE_DIR", str(tmp_path))
     with monkeypatch.context() as patch:
-        # Exact source-image planning may construct local coefficient maps.
-        # The final descriptor artifact remains deferred until materialization.
+        # The standard preview never prepares coefficient or source-image rows.
         patch.setattr(general, "_general_compile", lambda *args, **kwargs: pytest.fail("materialized during preview"))
+        patch.setattr(general, "_build_general_source_image_inventory", lambda *args, **kwargs: pytest.fail("image work during preview"))
         basis = Basis.from_config(config, representation=rep, runtime=runtime)
         preview = basis.catalogue.counts()["by_component"]["main"]
     assert basis.resolution.capability_report["basis_create_available"] is True
+    assert preview["exact_image_count"] is None
+    assert preview["physical_image_upper_bound"] > 0
+    assert preview["coefficient_materialization_performed"] is False
+    basis.catalogue.plan().resolve_physical_image()
+    preview = basis.catalogue.counts()["by_component"]["main"]
     assert preview["exact_image_count"] > 0
     assert preview["independent_inventory"]["rule"] == "exact_source_image_ldl_v1"
-    assert preview["coefficient_materialization_performed"] is True
+    assert preview["coefficient_materialization_performed"] is False
+    assert preview["groups"][0]["original_certification_required_coefficients"] is True
     def forbidden_source_plan(*args, **kwargs):
         raise AssertionError("Preview and materialization must share one exact source-image plan")
     with monkeypatch.context() as patch:

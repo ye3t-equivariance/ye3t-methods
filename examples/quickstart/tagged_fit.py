@@ -15,7 +15,7 @@ from ye3t_methods import Basis, LinearModel
 
 fixtures = Path(__file__).with_name("fixtures")
 workflow = Path(os.environ.get("YE3T_WORKFLOW_ROOT", "~/ye3t-workflows")).expanduser()
-config = {
+cfg_ye3t = config = {
     'metadata': {
         'schema': 'ye3t_config_v1',
         'name': 'ni_tagged_fit',
@@ -98,9 +98,8 @@ structures = read(config["metadata"]["training_structures"], index=":")
 started = perf_counter()
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
-catalogue = basis.catalogue.counts()
-print("independent features per center", catalogue["exact_total_per_center"], flush=True)
-print("planning used source coefficients", catalogue["coefficient_materialization_performed"], flush=True)
+preview = basis.catalogue.plan().preflight_counts()
+print("catalogue status / count / bound", preview["status"], preview["count"], preview["upper_bound"], flush=True)
 planned = perf_counter()
 model = LinearModel(basis).fit(structures, config=config)
 fitted = perf_counter()

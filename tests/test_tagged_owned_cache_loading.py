@@ -9,7 +9,7 @@ import pytest
 from ase import Atoms
 
 from test_tagged_cauchy_general_workflow import general_descriptor
-from ye3t_methods.atomistic.ace.descriptors import YE3TDescriptors
+from ye3t_methods.ace.descriptors import YE3TDescriptors
 from ye3t_methods.atomistic.representations import YE3TRepresentation
 
 

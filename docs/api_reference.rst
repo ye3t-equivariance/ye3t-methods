@@ -16,9 +16,10 @@ angular tuples before compiler counting and materialization. The ranks-one-throu
 tagged quickstart uses it to select its intended input angular patterns.
 
 ``ye3t_methods.FeatureLabel`` represents an actual fitted descriptor column.
-Maintained low-level modules live under ``ye3t_methods.atomistic``. The
-``ye3t_ace`` module path is a read-only import shim for historical saved
-Torch models; versioned artifact schema identifiers remain readable.
+ACE utilities live under ``ye3t_methods.ace`` and source utilities under
+``ye3t_methods.atomistic``. Methods readers resolve historical pickle class
+names while loading trusted Torch bundles. Versioned artifact schema
+identifiers remain readable.
 
 .. list-table::
    :header-rows: 1

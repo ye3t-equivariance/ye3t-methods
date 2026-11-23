@@ -40,7 +40,7 @@ def _config(parent, L):
 
 
 def test_a_s_compatibility_report_counts_resolved_multiplicity_copies():
-    from ye3t_methods.atomistic.ace.descriptors import (
+    from ye3t_methods.ace.descriptors import (
         _a_s_matrix_unit_global_coupler_compatibility_report,
     )
 
@@ -56,7 +56,7 @@ def test_a_s_compatibility_report_counts_resolved_multiplicity_copies():
 
 def test_coefficient_descriptor_views_report_resolved_alpha_copies():
     from ye3t import CompileGlobalYE3TCouplers, YE3TRotationTarget, YE3TSpec
-    from ye3t_methods.atomistic.ace.descriptors import YE3TDescriptorSet
+    from ye3t_methods.ace.descriptors import YE3TDescriptorSet
 
     common = dict(
         content=(1, 2, 3), target_rotation=YE3TRotationTarget(L_R=0),

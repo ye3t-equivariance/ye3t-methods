@@ -11,7 +11,7 @@ from ye3t_methods import Basis, LinearModel
 
 fixtures = Path(__file__).with_name("fixtures")
 workflow = Path(os.environ.get("YE3T_WORKFLOW_ROOT", "~/ye3t-workflows")).expanduser()
-config = {
+cfg_ye3t = config = {
     'metadata': {
         'schema': 'ye3t_config_v1',
         'name': 'ni_sklearn_fit',
@@ -82,7 +82,8 @@ config = {
 structures = read(config["metadata"]["training_structures"], index=":")
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
-print("coefficient-free catalogue preview", basis.catalogue.counts()["by_component"])
+preview = basis.catalogue.plan().preflight_counts()
+print("catalogue status / count / bound", preview["status"], preview["count"], preview["upper_bound"])
 output = Path(config["metadata"]["output_path"])
 output.mkdir(parents=True, exist_ok=True)
 

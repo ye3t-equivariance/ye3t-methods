@@ -208,3 +208,124 @@ def tagged_config():
                           "angular_patterns_by_rank": {2: [[1, 1]], 4: [[1, 1, 1, 1]]}}},
         "runtime": {"evaluator": "auto", "neighbors": "auto", "device": "cpu", "dtype": "float64"},
         "model": {}, "targets": {}, "validation": {}}
+
+
+def _weighted_shell_frames(basis, count=8, seed=91):
+    """Labelled Ni4 frames from fixed coefficients plus noise; frame 1 has no stress."""
+    rng = np.random.default_rng(seed)
+    coefficients = rng.normal(size=len(basis.labels))*.01
+    frames, rows = [], []
+    for index in range(count):
+        atoms = atoms_fixture()
+        atoms.positions += rng.normal(scale=.08, size=atoms.positions.shape)
+        row = _scalar_geometry_row(basis, atoms, True, True)
+        atoms.info["energy"] = float(row["energy"]@coefficients+rng.normal(scale=1e-3))
+        atoms.arrays["forces"] = (row["forces"]@coefficients+rng.normal(scale=1e-3, size=3*len(atoms))).reshape(-1, 3)
+        if index != 1:
+            atoms.info["stress"] = row["stress"]@coefficients+rng.normal(scale=1e-4, size=6)
+        atoms.info.update(wE=float(rng.uniform(.2, 3.)), wF=float(rng.uniform(.2, 3.)),
+                          wS=0. if index == 1 else float(rng.uniform(.2, 3.)))
+        frames.append(atoms)
+        rows.append(row)
+    return frames, rows
+
+
+def _weighted_config(weight_keys=None):
+    cfg = shell_config()
+    cfg["model"]["fit"] = {"solver": "ridge", "objective": "physical_mse", "alpha": 1e-6,
+                           "weights": {"energy": .1, "forces": 1., "stress": .5}}
+    if weight_keys is not None:
+        cfg["model"]["fit"]["weight_keys"] = weight_keys
+    cfg["model"]["reference_energy"] = {"per_species_E0_eV": {"Ni": 0.}, "fit_E0": False}
+    cfg["validation"] = {"checks": []}
+    return cfg
+
+
+def test_weight_keys_match_weighted_ridge_oracle_and_skip_unweighted_stress(tmp_path):
+    cfg = _weighted_config({"energy": "wE", "forces": "wF", "stress": "wS"})
+    cfg["runtime"]["cache"] = {"directory": str(tmp_path / "rows"), "mode": "auto"}
+    basis = Basis.from_config(cfg["basis"], representation=YE3TRepresentation.from_config(cfg["representation"]), runtime=cfg["runtime"])
+    frames, rows = _weighted_shell_frames(basis)
+    model = LinearModel(basis).fit(frames, config=cfg)
+    beta = np.asarray(model._fitted["beta"]).reshape(-1)
+    # Independent oracle: (1/S) sum_s [wE (dE/N)^2 + wF mean dF^2 + wS mean dsigma^2] + alpha |beta|^2.
+    design, target = [], []
+    for atoms, row in zip(frames, rows):
+        n = len(atoms)
+        blocks = (("energy", .1*atoms.info["wE"], row["energy"].reshape(1, -1)/n, [atoms.info["energy"]/n]),
+                  ("forces", atoms.info["wF"], row["forces"], atoms.arrays["forces"].reshape(-1)),
+                  ("stress", .5*atoms.info["wS"], row["stress"], atoms.info.get("stress", np.zeros(6))))
+        for _, weight, x, y in blocks:
+            if weight:
+                design.append(np.sqrt(weight/len(x))*x)
+                target.append(np.sqrt(weight/len(x))*np.asarray(y, float))
+    x = np.vstack(design)/np.sqrt(len(frames))
+    y = np.concatenate(target)/np.sqrt(len(frames))
+    width = x.shape[1]
+    oracle = np.linalg.lstsq(np.vstack((x, np.sqrt(1e-6)*np.eye(width))), np.r_[y, np.zeros(width)], rcond=None)[0]
+    np.testing.assert_allclose(beta, oracle, rtol=1e-7, atol=1e-9)
+    metadata = model._fitted["fit_metadata"]
+    assert metadata["weight_keys"] == {"energy": "wE", "forces": "wF", "stress": "wS"}
+    assert metadata["weighted_structure_counts"] == {"energy": 8, "forces": 8, "stress": 7}
+    # The stress-free frame is scored only for energy and forces in skip mode.
+    with pytest.raises(RuntimeError, match="no calculator"):
+        model.score(frames, config=cfg)
+    scores = model.score(frames, config=cfg, missing_targets="skip")
+    assert scores["stress_structure_count"] == 7 and scores["energy_structure_count"] == 8
+
+
+def test_unit_weight_factors_reproduce_unweighted_fit_and_require_positive_stress_labels(tmp_path):
+    plain = _weighted_config()
+    keyed = _weighted_config({"energy": "one", "forces": "one", "stress": "one"})
+    for cfg in (plain, keyed):
+        cfg["runtime"]["cache"] = {"directory": str(tmp_path / "rows"), "mode": "auto"}
+    basis = Basis.from_config(plain["basis"], representation=YE3TRepresentation.from_config(plain["representation"]), runtime=plain["runtime"])
+    frames, _ = _weighted_shell_frames(basis)
+    frames = [frame for index, frame in enumerate(frames) if index != 1]
+    for frame in frames:
+        frame.info["one"] = 1.
+    first = np.asarray(LinearModel(basis).fit(frames, config=plain)._fitted["beta"])
+    basis = Basis.from_config(keyed["basis"], representation=YE3TRepresentation.from_config(keyed["representation"]), runtime=keyed["runtime"])
+    second = np.asarray(LinearModel(basis).fit(frames, config=keyed)._fitted["beta"])
+    np.testing.assert_array_equal(first, second)
+    missing = [frame.copy() for frame in frames]
+    del missing[0].info["stress"]
+    with pytest.raises(ValueError, match="lacks precomputed 'stress'"):
+        LinearModel(basis).fit(missing, config=keyed)
+    del missing[1].info["one"]
+    missing[0].info["one"] = 1.
+    with pytest.raises(ValueError, match="lacks weight factor"):
+        LinearModel(basis).fit(missing, config=keyed)
+
+
+@pytest.mark.parametrize("fit_update", [
+    {"objective": "source_default", "weight_keys": {"energy": "w"}},
+    {"weight_keys": {"virial": "w"}},
+    {"weight_keys": {"energy": ""}},
+    {"weight_keys": {}},
+    {"weights": {"energy": .1, "forces": 1., "stress": 0.}, "weight_keys": {"stress": "w"}},
+])
+def test_invalid_weight_keys_fail_before_fitting(fit_update):
+    from ye3t_methods.config import resolve_linear_fit_config
+    cfg = _weighted_config()
+    cfg["model"]["fit"].update(fit_update)
+    basis = Basis.from_config(cfg["basis"], representation=YE3TRepresentation.from_config(cfg["representation"]), runtime=cfg["runtime"])
+    with pytest.raises(ValueError):
+        resolve_linear_fit_config(cfg, basis)
+
+
+def test_runtime_content_guard_is_configurable_without_changing_basis_identity():
+    # The fixed-content guard belongs to density/tagged catalogue previews.
+    cfg = tagged_config()
+    representation = YE3TRepresentation.from_config(cfg["representation"])
+    default = Basis.from_config(cfg["basis"], representation=representation, runtime=cfg["runtime"])
+    guarded = Basis.from_config(cfg["basis"], representation=representation,
+                                runtime={**cfg["runtime"], "resource_limits": {"maximum_fixed_contents": 1}})
+    assert guarded.resolution.sha256 == default.resolution.sha256
+    with pytest.raises(MemoryError, match="maximum_fixed_contents=1"):
+        guarded.catalogue.counts()
+    assert guarded.catalogue.counts(maximum_fixed_contents=4096) == default.catalogue.counts()
+    for value in (0, 2.5, "8"):
+        with pytest.raises(ValueError, match="resource_limits"):
+            Basis.from_config(cfg["basis"], representation=representation,
+                              runtime={**cfg["runtime"], "resource_limits": {"maximum_fixed_contents": value}})

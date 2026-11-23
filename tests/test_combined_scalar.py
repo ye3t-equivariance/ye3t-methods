@@ -288,7 +288,7 @@ def test_combine_independently_configured_pace_and_jacobi(tmp_path, monkeypatch)
     application = ordinary._descriptor.ace_descriptor.ordinary_scalar_catalogue
     assert application["schema"] == "ye3t_ordinary_scalar_catalogue_v2"
     import ye3t.couplings
-    from ye3t_methods.atomistic.ace import lammps_export
+    from ye3t_methods.ace import lammps_export
 
     with monkeypatch.context() as patch:
         patch.setattr(ye3t.couplings, "compile", lambda *args, **kwargs:
@@ -574,7 +574,7 @@ def test_combine_independently_configured_pace_and_jacobi(tmp_path, monkeypatch)
         "import os, sys, numpy as np",
         "os.environ['YE3T_CACHE_DIR'] = sys.argv[2]",
         "import ye3t.couplings",
-        "from ye3t_methods.atomistic.ace import lammps_export",
+        "from ye3t_methods.ace import lammps_export",
         "def fail(*args, **kwargs): raise AssertionError('compiler ran after restart')",
         "ye3t.couplings.compile = fail",
         "lammps_export.compile_ordinary_scalar_catalogue = fail",

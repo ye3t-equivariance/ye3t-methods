@@ -19,7 +19,7 @@ from ye3t_methods import LinearModel
 
 paper = Path(__file__).resolve().parents[1] / "publication" / "cost_comparison"
 workflow = Path(os.environ.get("YE3T_WORKFLOW_ROOT", "~/ye3t-workflows")).expanduser()
-config = {
+cfg_ye3t = config = {
     "metadata": {
         "schema": "ye3t_config_v1", "name": "paper_ni_nve", "status": "stable",
         "system": {

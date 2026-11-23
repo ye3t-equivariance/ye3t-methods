@@ -25,8 +25,6 @@ from ye3t.cache.artifacts import (
     artifact_hash,
 )
 
-from ye3t_methods.atomistic.equivariant_calc.ace_eval_v2 import GeneralizedCouplingLibrary
-from ye3t_methods.atomistic.equivariant_calc.labeling import CompactLabel, normalize_compact_label
 from ye3t_methods.atomistic._record import recordclass
 
 
@@ -37,7 +35,7 @@ _ARRAY_NAME = re.compile(r"^a[0-9]+_[mc]$")
 _SETTINGS_FIELDS = (
     "ranks", "basis_type", "elems", "nmax", "lmax", "lmin", "L_R",
     "M_R_values", "k_o_max", "k_max", "aux_lmax", "max_labels_per_rank",
-    "tree_type", "parity_filter",
+    "tree_type", "parity_filter", "coordinate_convention",
 )
 
 
@@ -62,8 +60,8 @@ def _package_version(name):
         return "source-tree" if name == "ye3t" else "source"
 
 
-def _cache_mode():
-    mode = str(os.environ.get("YE3T_CACHE_MODE", "auto")).strip().lower()
+def _cache_mode(mode=None):
+    mode = str(os.environ.get("YE3T_CACHE_MODE", "auto") if mode is None else mode).strip().lower()
     if mode == "refresh":
         return "rebuild"
     if mode not in {"auto", "read_only", "rebuild", "off"}:
@@ -235,12 +233,16 @@ def _memory_bytes(value, seen=None):
             _memory_bytes(getattr(value, name), seen)
             for name in value.__record_fields__ if hasattr(value, name)
         )
-    if isinstance(value, GeneralizedCouplingLibrary):
+    library_type = getattr(sys.modules.get(
+        "ye3t_methods.atomistic.equivariant_calc.ace_eval_v2"), "GeneralizedCouplingLibrary", ())
+    if isinstance(value, library_type):
         return size + _memory_bytes(value.data, seen) + _memory_bytes(value.metadata, seen)
     return size
 
 
 def _encode_cache_value(family, value):
+    from ye3t_methods.atomistic.equivariant_calc.labeling import normalize_compact_label
+
     arrays = {}
     if family == "compact_labels":
         labels = value
@@ -310,6 +312,9 @@ def _encode_cache_value(family, value):
 
 
 def _decode_cache_value(family, key, payload, cache_dir=None):
+    from ye3t_methods.atomistic.equivariant_calc.ace_eval_v2 import GeneralizedCouplingLibrary
+    from ye3t_methods.atomistic.equivariant_calc.labeling import normalize_compact_label
+
     if (not isinstance(payload, dict)
             or payload.get("cache_schema") != DESCRIPTOR_BUILD_CACHE_SCHEMA
             or payload.get("family") != family):
@@ -364,8 +369,8 @@ def _decode_cache_value(family, key, payload, cache_dir=None):
     return labels, library, collection
 
 
-def _read_disk_cache(cache_dir, family, key):
-    mode = _cache_mode()
+def _read_disk_cache(cache_dir, family, key, mode=None):
+    mode = _cache_mode(mode)
     if mode in {"off", "rebuild"}:
         return None
     store = _store(cache_dir, "read_only")
@@ -398,8 +403,8 @@ def _read_disk_cache(cache_dir, family, key):
     return _decode_cache_value(family, key, result["payload"], cache_dir)
 
 
-def _write_disk_cache(cache_dir, family, key, value):
-    mode = _cache_mode()
+def _write_disk_cache(cache_dir, family, key, value, mode=None):
+    mode = _cache_mode(mode)
     if mode == "off":
         return None
     payload, numeric_bytes = _encode_cache_value(family, value)
@@ -568,8 +573,8 @@ def _descriptor_cache_manifest_payload(cache_dir):
         "package_versions": package_versions,
         "source_identifiers": {
             "descriptor_cache": "ye3t_methods.atomistic.cache.descriptors",
-            "coupling_library": GeneralizedCouplingLibrary.__name__,
-            "compact_label": CompactLabel.__name__,
+            "coupling_library": "GeneralizedCouplingLibrary",
+            "compact_label": "CompactLabel",
         },
         "families": dict(families),
         "entry_count": int(len(entries)),
@@ -623,6 +628,7 @@ def load_descriptor_build_cache_manifest(cache_dir):
 
 def settings_cache_key(settings):
     """Return an immutable key for descriptor-generation settings."""
+    convention = str(getattr(settings, "coordinate_convention", "legacy_independent"))
     return (
         tuple(int(x) for x in settings.ranks),
         str(settings.basis_type),
@@ -638,13 +644,15 @@ def settings_cache_key(settings):
         None if settings.max_labels_per_rank is None else int(settings.max_labels_per_rank),
         str(settings.tree_type),
         str(getattr(settings, "parity_filter", "natural")),
-    )
+    ) + ((convention,) if convention != "legacy_independent" else ())
 
 
 def compact_label_cache_key(
     compact_labels,
 ):
     """Return an immutable key for a compact-label list."""
+    from ye3t_methods.atomistic.equivariant_calc.labeling import normalize_compact_label
+
     normalized = [normalize_compact_label(label) for label in compact_labels]
     return tuple(
         (
@@ -723,12 +731,14 @@ class DescriptorBuildCache:
 
     def __init__(self, max_compact_label_entries = 64, max_artifact_entries = 16,
                  cache_dir = None, max_compact_label_bytes = 64 * 1024 * 1024,
-                 max_artifact_bytes = 256 * 1024 * 1024):
+                 max_artifact_bytes = 256 * 1024 * 1024, cache_mode=None):
         self.max_compact_label_entries = int(max_compact_label_entries)
         self.max_artifact_entries = int(max_artifact_entries)
         self.max_compact_label_bytes = int(max_compact_label_bytes)
         self.max_artifact_bytes = int(max_artifact_bytes)
         self.cache_dir = _normalize_cache_dir(cache_dir)
+        _cache_mode(cache_mode)
+        self.cache_mode = cache_mode
         self._compact_labels = OrderedDict()
         self._artifacts = OrderedDict()
         self._compact_label_sizes = {}
@@ -793,11 +803,15 @@ class DescriptorBuildCache:
         )
 
     def get_compact_labels(self, key):
-        item = (None if _cache_mode() == "rebuild"
+        mode = _cache_mode(self.cache_mode)
+        if mode == "off":
+            self.compact_label_misses += 1
+            return None
+        item = (None if mode == "rebuild"
                 else self._compact_labels.get(key))
         if item is None:
             self.compact_label_misses += 1
-            disk_item = _read_disk_cache(self.cache_dir, "compact_labels", key)
+            disk_item = _read_disk_cache(self.cache_dir, "compact_labels", key, mode)
             if disk_item is not None:
                 self.compact_label_disk_hits += 1
                 self._remember_compact_labels(key, disk_item)
@@ -810,8 +824,11 @@ class DescriptorBuildCache:
         return item
 
     def put_compact_labels(self, key, value):
+        mode = _cache_mode(self.cache_mode)
+        if mode == "off":
+            return value
         if self.cache_dir is not None:
-            result = _write_disk_cache(self.cache_dir, "compact_labels", key, value)
+            result = _write_disk_cache(self.cache_dir, "compact_labels", key, value, mode)
             if result is not None:
                 status, value = result
             else:
@@ -822,11 +839,15 @@ class DescriptorBuildCache:
         return value
 
     def get_artifacts(self, key):
-        item = (None if _cache_mode() == "rebuild"
+        mode = _cache_mode(self.cache_mode)
+        if mode == "off":
+            self.artifact_misses += 1
+            return None
+        item = (None if mode == "rebuild"
                 else self._artifacts.get(key))
         if item is None:
             self.artifact_misses += 1
-            disk_item = _read_disk_cache(self.cache_dir, "artifacts", key)
+            disk_item = _read_disk_cache(self.cache_dir, "artifacts", key, mode)
             if disk_item is not None:
                 self.artifact_disk_hits += 1
                 self._remember_artifacts(key, disk_item)
@@ -843,8 +864,11 @@ class DescriptorBuildCache:
         key,
         value,
     ):
+        mode = _cache_mode(self.cache_mode)
+        if mode == "off":
+            return value
         if self.cache_dir is not None:
-            result = _write_disk_cache(self.cache_dir, "artifacts", key, value)
+            result = _write_disk_cache(self.cache_dir, "artifacts", key, value, mode)
             if result is not None:
                 status, value = result
             else:

@@ -290,6 +290,15 @@ def _policy_disables_factorized(policy):
     return str(policy) in {"0", "false", "no", "off", "disable", "disabled"}
 
 
+def _descriptor_coordinate_convention(key):
+    _, marker, convention = str(key).rpartition("|coordinate_convention=")
+    if not marker:
+        return "legacy_independent"
+    if convention != "canonical_normalized_blocks_v1":
+        raise ValueError("Unknown descriptor coordinate convention in feature identity.")
+    return convention
+
+
 def _direct_symmetric_power_disabled():
     return _ace_env_flag("DISABLE_DIRECT_SYMMETRIC_POWER", False)
 
@@ -902,14 +911,25 @@ class ACECovariantEvaluator(torch.nn.Module):
     def _compile_descriptors(
         self,
         descriptors,
+        *,
+        explicit_rows=False,
     ):
         policy = self._factorized_runtime_policy()
+        if explicit_rows and _policy_forces_factorized(policy):
+            raise ValueError("Explicit normal-equation rows require an optional factorized runtime policy.")
         physical_eta_bound = any(str(desc.key).endswith("|physical_eta_bound")
                                  for desc in descriptors)
         if physical_eta_bound and _policy_forces_factorized(policy):
             raise RuntimeError("Factorized descriptor runtime does not support bound physical eta channels.")
-        direct_disabled = _direct_symmetric_power_disabled()
-        factorized_disabled = _factorized_descriptor_disabled()
+        coordinate_conventions = {_descriptor_coordinate_convention(desc.key) for desc in descriptors}
+        if len(coordinate_conventions) > 1:
+            conventions = ", ".join(sorted(coordinate_conventions))
+            raise ValueError(f"Incompatible ACE coordinate conventions ({conventions}). Evaluate the batches separately.")
+        ordered = "canonical_normalized_blocks_v1" in coordinate_conventions
+        if ordered and _policy_forces_factorized(policy):
+            raise ValueError("Canonical ordered ACE coordinates require evaluation of the supplied rows.")
+        direct_disabled = bool(explicit_rows) or ordered or _direct_symmetric_power_disabled()
+        factorized_disabled = bool(explicit_rows) or ordered or _factorized_descriptor_disabled()
         descriptor_identity = tuple(
             (
                 str(desc.key),

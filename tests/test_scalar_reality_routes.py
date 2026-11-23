@@ -7,7 +7,7 @@ from ase import Atoms
 
 from ye3t.core.basis import ExactACELabeler
 from ye3t_methods.atomistic import YE3TDescriptors
-from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarCalculator, LinearACEScalarModelBundle
+from ye3t_methods.ace.linear_ace import LinearACEScalarCalculator, LinearACEScalarModelBundle
 from ye3t_methods.atomistic._record import record_replace
 from ye3t_methods.atomistic.tagged_cauchy_image import TaggedCauchyImageLinearModel
 from ye3t_methods import Basis

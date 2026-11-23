@@ -11,7 +11,7 @@ import zipfile
 import numpy as np
 
 from ye3t import YE3TRepresentation
-from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarModelBundle
+from ye3t_methods.ace.linear_ace import LinearACEScalarModelBundle
 from ye3t_methods.atomistic.tagged_cauchy_image import load_tagged_cauchy_image_model
 
 

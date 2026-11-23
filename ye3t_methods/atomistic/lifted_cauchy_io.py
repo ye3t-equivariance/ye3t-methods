@@ -1020,7 +1020,7 @@ def export_lifted_cauchy_linear_bundle(model, directory):
         timestep hot path.
     """
 
-    from ye3t_methods.atomistic.ace.linear_ace import export_scalar_bundle_to_yace
+    from ye3t_methods.ace.linear_ace import export_scalar_bundle_to_yace
     from ye3t_methods.atomistic.lifted_cauchy_linear import (
         _LiftedCauchyLinearModel,
         _OrdinaryLiftedCauchyLinearModel,

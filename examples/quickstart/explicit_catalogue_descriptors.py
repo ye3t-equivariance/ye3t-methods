@@ -9,7 +9,7 @@ from ye3t import YE3TRepresentation
 from ye3t_methods import Basis
 
 
-config = {
+cfg_ye3t = config = {
     "metadata": {
         "schema": "ye3t_config_v1", "name": "cu_ni_selected_catalogue",
         "status": "experimental",
@@ -57,7 +57,9 @@ config = {
 
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
-preview = basis.catalogue.counts()
+plan = basis.catalogue.plan()
+preview = plan.preflight_counts()
+print("catalogue status / count / bound", preview["status"], preview["count"], preview["upper_bound"])
 print("independent features by center", preview["by_component"]["main"]["by_center"])
 print("source coefficient preparation", preview["coefficient_materialization_performed"])
 intermediates = basis.catalogue.intermediates(center="Cu")["main"]

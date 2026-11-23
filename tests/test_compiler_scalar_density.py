@@ -57,11 +57,18 @@ def test_ordinary_count_precedes_materialization_and_labels_preserve_source(monk
     def forbidden(*args, **kwargs):
         raise AssertionError('No compile during source inventory.')
     with monkeypatch.context() as local:
+        local.setenv('YE3T_CACHE_MODE', 'off')
         local.setattr(couplings, 'compile', forbidden)
+        local.setattr(couplings, 'count', forbidden)
         basis = build(config())
-        counts = basis.catalogue.counts()
+        preview = basis.catalogue.counts()
+        assert preview['label_allocations'] == 0
+        assert not preview['source_image_resolution_performed']
+    counts = couplings.count(basis.cauchy_compiler_request())
     assert basis.source == 'density'
     assert counts['multiplet_count'] == counts['physical_image_rank'] > 0
+    assert preview['status'] == 'exact'
+    assert preview['physical_multiplet_count'] == counts['physical_image_rank']
     labels = basis.labels
     assert len(labels) == counts['multiplet_count']
     assert {label.as_dict()['N'] for label in labels} == {1, 2, 3, 4}

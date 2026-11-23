@@ -3,7 +3,7 @@ Standardized linear fitting
 
 The configured workflow uses ``ye3t.YE3TRepresentation``,
 ``ye3t_methods.Basis`` and ``ye3t_methods.LinearModel``. An extended XYZ file
-read by ASE supplies the training structures. All examples expose seven
+read by ASE supplies the training structures. The linear examples below expose seven
 editable sections: metadata, basis, representation, runtime, model, targets
 and validation.
 
@@ -24,7 +24,7 @@ demonstrates execution; it does not establish accuracy on another system.
    representation = YE3TRepresentation.from_config(config["representation"])
    basis = Basis.from_config(config["basis"], representation=representation,
                              runtime=config["runtime"])
-   print(basis.catalogue.counts())  # Reports any source-coefficient preparation.
+   print(basis.catalogue.counts())  # Coefficient-free screening.
    model = LinearModel(basis).fit(structures, config=config)
    output = Path(config["metadata"]["output_path"])
    output.parent.mkdir(parents=True, exist_ok=True)
@@ -32,6 +32,37 @@ demonstrates execution; it does not establish accuracy on another system.
    restored = LinearModel.read(saved)
    atoms = read(config["metadata"]["evaluation_structure"])
    atoms.calc = restored.ase_calculator(evaluator=config["runtime"]["evaluator"])
+
+Planning and construction backends
+----------------------------------
+
+``basis.catalogue.plan()`` owns the normalized contents, actions and selected
+coordinate convention. Its ``preflight_counts()`` performs integer screening
+or reads matching count metadata without opening coefficient arrays. The
+returned status is ``exact``, ``bound`` or ``unavailable``. An unresolved
+physical image remains visible; a formal multiplicity does not establish the
+independence of functions after pooling.
+
+.. code-block:: python
+
+   prepared = basis.catalogue.plan()
+   inventory = prepared.preflight_counts()
+   print(inventory["status"], inventory["count"], inventory["upper_bound"])
+
+Label inspection is an explicit subsequent stage. Building or fitting consumes
+the owned plan and its shared coefficient blocks. Supported physical-image
+resolution can be requested separately with ``prepared.resolve_physical_image()``;
+it may perform exact preparation. Once accepted, an exact selected scalar image
+can seed reusable count metadata for later screening. That metadata identifies
+the actual finite selection and does not enlarge its admitted physical span.
+
+``runtime.construction.backend`` accepts ``auto``, ``cpp`` or ``python`` and is
+independent of ``runtime.evaluator``. ``auto`` uses compatible installed native
+constructors when available and otherwise uses the supported Python path.
+Explicit ``cpp`` reports a missing required capability. It does not silently
+change backend. Exact discrete coordinate/source preparation and numerical
+coefficient evaluation have separate cache and timing boundaries. Saved
+coordinates and fitted weights retain their existing convention on reload.
 
 Editable presets
 ----------------
@@ -68,8 +99,7 @@ sections shown in the quickstart files and reaches the same resolver.
 family. The shell windows are dimensionless fractions of each pair cutoff.
 Changing the basis kind alone is insufficient to change its radial family or
 occupation settings; select that family's preset or edit the visible fields
-together. The ACE compatibility package exposes the matching factory from
-``ye3t_ace.config``.
+together. Use ``ye3t_methods.config.preset_config`` for these Methods presets.
 
 Aligned explicit contents and root chemistry
 ------------------------------------------
@@ -109,10 +139,16 @@ are resolved by the compiler. A content can yield several independent features.
 Optional per-record ``intermediates`` uses the same ``young_kappa`` and
 ``block_rotation`` grammar as ``representation.intermediates``. The effective
 selection satisfies both the global and local restrictions. The compiler-backed
-inspection method reports admissible labels and the independent physical-image
-inventory. Exact pooled counts report any source-coefficient preparation.
+inspection method reports admissible labels and available physical-image
+information. Strict counts report the proved independent inventory or its
+bound without source-coefficient preparation.
 The number of admissible coupling labels can exceed the independent physical
 feature count after pooling. Use ``counts()`` for the latter.
+
+Density and tagged ``counts()`` refuse catalogues with more than 4096 candidate
+fixed contents before any coefficient work. Raise the guard with
+``runtime.resource_limits.maximum_fixed_contents``; it is a resource setting and
+does not change the basis resolution identity.
 
 Set ``variations=True`` on a record only to enumerate different alignments of
 its chemical/radial/angular multisets. For example, Cu/Ni with radial indices
@@ -267,6 +303,16 @@ force/stress losses average over components, and the physical target weights
 are visible in the configuration. Scaling uses training rows only; saved
 weights are transformed back to the physical compiler coordinates. Species
 reference offsets remain unpenalized in the built-in ridge solver.
+
+``model.fit.weight_keys`` optionally names per-structure factors stored in
+``atoms.info``, for example ``{"energy": "w_E", "forces": "w_F", "stress": "w_S"}``.
+Each factor multiplies the corresponding ``model.fit.weights`` value for that
+structure, in the fitting rows and in the training-normalized penalty rows.
+A zero factor removes that quantity for the structure, so a structure without a
+stress label needs a zero stress factor; a missing label with a positive factor
+is an error. Fit metadata records the keys and the number of structures that
+enter each target. ``LinearModel.score(..., missing_targets="skip")`` scores each
+target only on structures carrying its label and reports the structure counts.
 
 The shared ``physical_mse`` ridge fitter streams QR statistics. Its persistent regression state
 scales with feature count, rather than the total number of force observations;

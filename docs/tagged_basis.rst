@@ -37,19 +37,63 @@ The distinct-occurrence option currently supports pooled scalar shifted-Jacobi
 sources. Choosing it changes the physical functions; saved models retain
 their original source and fitted coordinates.
 
-``basis.catalogue.counts()`` returns the exact independent scalar inventory
-before the descriptor evaluator is built. Established analytical rules are
-used first. Other finite selected unions use an exact source-image Hermitian
-LDL calculation in independent species/radial/angular moment coordinates.
+Retained role selections use ``basis.catalogue.role_block_partitions_by_rank``.
+For a rank-four two-tag catalogue, the inclusive profile can select the
+occupancy orbit ``(2, 1; 1)`` and ``(1, 2; 1)``, where the last entry
+is the fixed background:
+
+.. code-block:: python
+
+   config["basis"]["tensor_product"]["source_profile"] = "inclusive_moments"
+   config["basis"]["tensor_product"]["tag_counts_per_rank"][4] = [2]
+   config["basis"]["catalogue"]["role_block_partitions_by_rank"] = {4: [[2, 1]]}
+
+The distinct-occurrence profile requires one factor per tag. With the same
+two-tag budget at rank four, select two singletons and two background factors:
+
+.. code-block:: python
+
+   config["basis"]["tensor_product"]["source_profile"] = "distinct_occurrences"
+   config["basis"]["tensor_product"]["tag_counts_per_rank"][4] = [2]
+   config["basis"]["catalogue"]["role_block_partitions_by_rank"] = {4: [[1, 1]]}
+
+Only rank four receives an explicit role partition. In the distinct profile,
+the two background factors also use distinct atom occurrences.
+
+``basis.catalogue.counts()`` performs coefficient-free screening before the
+descriptor evaluator is built. It reports an exact count when a proved
+whole-selection rule or accepted count certificate applies; other physical
+images remain bounds or unavailable with a specific reason. Explicitly request
+supported exact preparation with
+``basis.catalogue.plan().resolve_physical_image()``. Finite selected unions can
+use an exact source-image Hermitian LDL calculation in independent
+species/radial/angular moment coordinates during this operation.
 It includes overlaps between ranks and retains original selected functions,
 with exact relations for the dependent candidates examined. A configured
 feature cap defines a selected independent prefix; its count is not a claim
 about the uncapped catalogue. This initial planning work can require source
 coefficients, reported by ``coefficient_materialization_performed``. The
 inventory and relations are cached, and evaluation performs no rank discovery.
-``basis.catalogue.repeated_content_summary()`` remains a cheaper structural
-preview. Resource limits produce an explicit error when exact planning cannot
+Later screening reuses the count metadata; independent label inspection reuses
+the same selected coordinate IDs. ``intermediates(kind="abstract")`` inspects
+candidate paths without initiating source preparation, while
+``kind="independent_physical"`` requires a qualified image.
+``basis.catalogue.repeated_content_summary()`` reports input content counts.
+Resource limits produce an explicit error when exact preparation cannot
 complete within the configured bounds.
+
+A partial role selection can return a bound during strict screening. For a
+supported finite pooled image, inspect the prepared count and its independent
+labels through the same plan:
+
+.. code-block:: python
+
+   plan = basis.catalogue.plan()
+   screening = plan.preflight_counts()
+   if screening["status"] != "exact":
+       plan.resolve_physical_image()
+   independent = plan.preflight_counts()
+   labels = tuple(plan.iter_labels(kind="independent_physical"))
 
 For a new scalar fit, construct ``ye3t.YE3TRepresentation`` and pass it to
 ``Basis.from_config`` before fitting ``LinearModel``. The seven-section

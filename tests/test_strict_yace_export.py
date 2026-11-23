@@ -9,8 +9,8 @@ from ase import Atoms
 
 from ye3t.core.basis import ExactACELabeler
 from ye3t_methods.atomistic import YE3TDescriptors
-from ye3t_methods.atomistic.ace.linear_ace import LinearACEScalarCalculator, LinearACEScalarModelBundle
-from ye3t_methods.atomistic.ace.yace import read_yace
+from ye3t_methods.ace.linear_ace import LinearACEScalarCalculator, LinearACEScalarModelBundle
+from ye3t_methods.ace.yace import read_yace
 from ye3t_methods.atomistic.couplings.exact_catalog import ExactCouplingCatalog
 from ye3t_methods.atomistic.equivariant_calc.descriptor_sets import DescriptorGenerationSettings
 from ye3t_methods.atomistic.equivariant_calc.site_basis_v2 import SiteBasisConfig

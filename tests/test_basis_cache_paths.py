@@ -280,16 +280,20 @@ def test_descriptor_cache_manifest_separates_legacy_orphans_and_detects_stalenes
 
 
 def test_descriptor_cache_manifest_recognizes_uninstalled_source_tree(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, request,
 ):
     import importlib.metadata
 
+    from ye3t.cache import artifacts
     from ye3t_methods.atomistic.cache import DescriptorBuildCache, load_descriptor_build_cache_manifest
     from ye3t_methods.atomistic.equivariant_calc import descriptor_sets
 
     def unavailable(name):
         raise importlib.metadata.PackageNotFoundError(name)
 
+    # A fresh uninstalled source process has no installed producer version cached.
+    artifacts._package_version.cache_clear()
+    request.addfinalizer(artifacts._package_version.cache_clear)
     monkeypatch.setattr(importlib.metadata, "version", unavailable)
     settings = descriptor_sets.DescriptorGenerationSettings.from_dict({
         "ranks": [1], "basis_type": "no_charge", "elems": ["Cu"],

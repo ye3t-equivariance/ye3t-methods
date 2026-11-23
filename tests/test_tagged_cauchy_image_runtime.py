@@ -39,7 +39,7 @@ from ye3t_methods.atomistic.tagged_cauchy_image import (
     realify_tagged_cauchy_image,
     tagged_cauchy_source_plan,
 )
-from ye3t_methods.atomistic.ace.descriptors import YE3TDescriptors, YE3TModel
+from ye3t_methods.ace.descriptors import YE3TDescriptors, YE3TModel
 from ye3t_methods.atomistic.representations import YE3TRepresentation
 from ye3t_methods.atomistic.tagged_cauchy_image_fit import (
     build_tagged_cauchy_image_normal_equations,

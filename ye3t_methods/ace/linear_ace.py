@@ -50,7 +50,7 @@ from ye3t_methods.atomistic.equivariant_calc.gradients import (
 from ye3t_methods.atomistic.equivariant_calc.cy_factor_product import CYFactorProductEvaluator
 from ye3t_methods.atomistic.equivariant_calc.site_basis_v2 import SiteBasisConfig
 from ye3t_methods.atomistic.equivariant_calc.site_basis_serialization import deserialize_site_basis_config, serialize_site_basis_config
-from ye3t_methods.atomistic.ace.yace import YACEFunction, write_yace
+from ye3t_methods.ace.yace import YACEFunction, write_yace
 from ye3t_methods.atomistic.utils.fit_weights import structure_fit_weights
 from ye3t_methods.atomistic.workflow_config import select_workflow_frames
 
@@ -4124,7 +4124,7 @@ def _validate_bundle_ordinary_scalar_catalogue(bundle):
     catalogue = metadata.get("ordinary_scalar_catalogue", None)
     if catalogue is None:
         return
-    from ye3t_methods.atomistic.ace.descriptors import _normalize_ordinary_scalar_catalogue
+    from ye3t_methods.ace.descriptors import _normalize_ordinary_scalar_catalogue
 
     catalogue = dict(catalogue)
     base_fields = {
@@ -4480,10 +4480,9 @@ def save_linear_ace_multi_cutoff_ase_bundle(
 
 
 def load_linear_ace_ase_bundle(path):
-    from ye3t_methods._saved_model_compat import ensure_saved_model_imports
+    from ye3t_methods._saved_model_compat import load_saved_model
 
-    ensure_saved_model_imports()
-    payload = torch.load(Path(path), weights_only=False)
+    payload = load_saved_model(Path(path))
     bundle = payload["bundle"]
     if not isinstance(bundle, LinearACEScalarModelBundle):
         raise TypeError(f"Expected LinearACEScalarModelBundle in {path!s}; got {type(bundle)!r}")
@@ -4491,10 +4490,9 @@ def load_linear_ace_ase_bundle(path):
 
 
 def load_linear_ace_multi_cutoff_ase_bundle(path):
-    from ye3t_methods._saved_model_compat import ensure_saved_model_imports
+    from ye3t_methods._saved_model_compat import load_saved_model
 
-    ensure_saved_model_imports()
-    payload = torch.load(Path(path), weights_only=False)
+    payload = load_saved_model(Path(path))
     bundle = payload["bundle"]
     if not isinstance(bundle, LinearACEMultiCutoffModelBundle):
         raise TypeError(f"Expected LinearACEMultiCutoffModelBundle in {path!s}; got {type(bundle)!r}")

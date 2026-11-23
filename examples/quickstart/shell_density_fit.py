@@ -13,7 +13,7 @@ from ye3t_methods import Basis, LinearModel
 
 fixtures = Path(__file__).with_name("fixtures")
 workflow = Path(os.environ.get("YE3T_WORKFLOW_ROOT", "~/ye3t-workflows")).expanduser()
-config = {
+cfg_ye3t = config = {
     'metadata': {
         'schema': 'ye3t_config_v1',
         'name': 'ni_shell_density_fit',
@@ -54,7 +54,8 @@ config = {
             'max_source_blocks': 2,
         },
     },
-    'runtime': {'device': 'cpu', 'dtype': 'float64', 'evaluator': 'auto', 'neighbors': 'ase'},
+    'runtime': {'construction': {'backend': 'auto'},  # Or 'cpp' / 'python'.
+                'device': 'cpu', 'dtype': 'float64', 'evaluator': 'auto', 'neighbors': 'ase'},
     'model': {
         'kind': 'linear',
         'fit': {
@@ -72,7 +73,8 @@ structures = read(config["metadata"]["training_structures"], index=":")
 started = perf_counter()
 representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
-print("coefficient-free catalogue preview", basis.catalogue.counts())
+preview = basis.catalogue.plan().preflight_counts()
+print("catalogue status / count / bound", preview["status"], preview["count"], preview["upper_bound"])
 planned = perf_counter()
 model = LinearModel(basis).fit(structures, config=config)
 fitted = perf_counter()

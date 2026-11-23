@@ -1,4 +1,7 @@
 """Geometry reuse excludes targets and preserves source and derivative identity."""
+import importlib
+import weakref
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -56,3 +59,41 @@ def test_refresh_recomputes_and_replaces_persistent_content(tmp_path):
     replay, hit = cached_linear_geometry_row(atoms, b'basis', {'energy': (1,)},
         lambda: pytest.fail('read_only evaluated geometry'), {**settings, 'mode': 'read_only'})
     assert hit and replay['energy'][0] == 2.
+
+
+def test_refresh_releases_validation_maps_before_replacement(tmp_path, monkeypatch):
+    cache_module = importlib.import_module(cached_linear_geometry_row.__module__)
+    atoms = Atoms("Ni")
+    settings = {"directory": str(tmp_path)}
+    cached_linear_geometry_row(atoms, b"basis", {"energy": (1,)},
+        lambda: {"energy": np.array([1.])}, settings)
+    final, = (tmp_path / "linear_sufficient_statistics").iterdir()
+    original_load = cache_module.load_linear_sufficient_statistics
+    original_replace = cache_module.os.replace
+    validation_maps = []
+    replacements = []
+
+    def track_load(*args, **kwargs):
+        loaded = original_load(*args, **kwargs)
+        validation_maps.extend(weakref.ref(value) for value in loaded["arrays"].values())
+        return loaded
+
+    def replace_after_release(source, destination):
+        if source == final:
+            assert validation_maps
+            assert all(reference() is None for reference in validation_maps)
+            replacements.append(destination)
+        return original_replace(source, destination)
+
+    with monkeypatch.context() as guards:
+        guards.setattr(cache_module, "load_linear_sufficient_statistics", track_load)
+        guards.setattr(cache_module.os, "replace", replace_after_release)
+        refreshed, hit = cached_linear_geometry_row(atoms, b"basis", {"energy": (1,)},
+            lambda: {"energy": np.array([2.])}, {**settings, "mode": "refresh"})
+    assert not hit and len(replacements) == 1
+    np.testing.assert_array_equal(refreshed["energy"], [2.])
+    replay, hit = cached_linear_geometry_row(atoms, b"basis", {"energy": (1,)},
+        lambda: pytest.fail("Read-only replay evaluated geometry"),
+        {**settings, "mode": "read_only"})
+    assert hit
+    np.testing.assert_array_equal(replay["energy"], [2.])

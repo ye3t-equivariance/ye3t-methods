@@ -63,37 +63,78 @@ def _slot_specht_partitions_tuple(value):
     return tuple(tuple(int(part) for part in partition) for partition in value)
 
 
-def _A_s_role_policy_report_from_metadata(slot_specht_partitions, metadata):
+def _A_s_role_policy_report_from_metadata(slot_specht_partitions, metadata, *, role_count=None):
     metadata = {} if metadata is None else dict(metadata)
-    carrier_options = {
-        key: metadata[key]
-        for key in (
-            "role_coordinate_policy",
-            "identical_role_filters_declared",
-            "role_filters_identical",
-            "identical_role_filters",
-            "role_coordinate_discarded_before_young_projection",
-            "discard_role_coordinate",
-        )
-        if key in metadata
+    counts = tuple(int(metadata[key]) for key in ("slot_count", "num_slots", "role_count")
+                   if key in metadata)
+    if role_count is not None:
+        counts += (int(role_count),)
+    if len(set(counts)) > 1:
+        raise ValueError("A_s representation role count disagrees with the physical source.")
+    role_count = counts[0] if counts else None
+    policy = str(metadata.get("role_coordinate_policy", "role_resolved")).strip().lower()
+    flags = {key: str(metadata.get(key, False)).strip().lower() in {"1", "true", "yes", "on"}
+             for key in ("identical_role_filters_declared", "role_filters_identical",
+                         "identical_role_filters", "role_coordinate_discarded_before_young_projection",
+                         "discard_role_coordinate", "ordinary_ace_symmetric_density",
+                         "treat_as_ordinary_ace_density", "A_s_as_ordinary_ACE_density",
+                         "force_ordinary_ace_symmetric_density", "force_A_s_as_ordinary_ACE_density")}
+    ordinary = any(flags[key] for key in ("ordinary_ace_symmetric_density",
+                   "treat_as_ordinary_ace_density", "A_s_as_ordinary_ACE_density")) or policy in {
+                       "ordinary_ace_symmetric_density", "ace_symmetric_density", "ordinary_ace"}
+    forced = flags["force_ordinary_ace_symmetric_density"] or flags["force_A_s_as_ordinary_ACE_density"]
+    if ordinary and not forced:
+        raise ValueError("A_s ordinary ACE symmetric-density fallback must be forced with "
+                         "force_ordinary_ace_symmetric_density=True.")
+    collapsed = ordinary or policy in {"collapsed", "commutative_density", "identical_filters_discarded", "discarded"}
+    identical = collapsed or any(flags[key] for key in ("identical_role_filters_declared",
+                                                      "role_filters_identical", "identical_role_filters"))
+    discarded = collapsed or flags["role_coordinate_discarded_before_young_projection"] or flags["discard_role_coordinate"]
+    selectors = ((slot_specht_partitions,) if isinstance(slot_specht_partitions, (str, bytes))
+                 else tuple(slot_specht_partitions or ()))
+    symbolic = any(isinstance(value, (str, bytes)) for value in selectors)
+    partitions = () if symbolic else _slot_specht_partitions_tuple(slot_specht_partitions)
+    nontrivial = any(len(partition) > 1 for partition in partitions)
+    if symbolic:
+        nontrivial = any(str(value).strip().lower() not in {"trivial", "symmetric", ""}
+                         for value in selectors)
+    role_report = {}
+    if role_count is None:
+        reasons = (("nontrivial role sectors require retained, non-identical role coordinates",)
+                   if nontrivial and (identical or discarded) else ())
+    else:
+        from ye3t.couplings import slot_specht_partitions as resolve_partitions
+        from ye3t.role import RoleResolvedCarrierSpec
+
+        permuted = tuple(int(metadata[key]) for key in ("permuted_role_count", "permuted_slot_count")
+                         if key in metadata)
+        if len(set(permuted)) > 1:
+            raise ValueError("A_s permuted role counts disagree.")
+        partitions = (() if not selectors else resolve_partitions(
+            slot_specht_partitions, slot_count=role_count,
+            permuted_slot_count=permuted[0] if permuted else role_count))
+        role_report = RoleResolvedCarrierSpec.from_options(role_count, metadata).carrier_policy_report(
+            partitions=partitions, target_permutation="trivial")
+        nontrivial = bool(role_report["nontrivial_sector_requested"])
+        reasons = tuple(role_report["reasons"])
+    return {
+        **role_report,
+        "carrier": "A_s",
+        "role_coordinate_policy": policy,
+        "role_count": role_count,
+        "slot_specht_partitions": partitions,
+        "nontrivial_slot_specht_partitions": tuple(partition for partition in partitions if len(partition) > 1),
+        "nontrivial_sector_requested": bool(nontrivial),
+        "identical_role_filters_declared": bool(identical),
+        "role_coordinate_discarded_before_young_projection": bool(discarded),
+        "collapse_declared": bool(identical and discarded),
+        "collapse_condition": "discarded or identical role coordinates collapse the role action; nontrivial Young sectors vanish",
+        "passed": not reasons,
+        "reasons": reasons,
+        "role_contract": role_report,
+        "validation_deferred": role_count is None,
+        "validation_scope": ("policy_only_until_source_binding" if role_count is None else "source_role_partitions"),
     }
-    partitions = _slot_specht_partitions_tuple(slot_specht_partitions)
-    if partitions:
-        carrier_options["slot_specht_partitions"] = partitions
-    target_permutation = "trivial"
-    nontrivial = tuple(partition for partition in partitions if len(partition) > 1)
-    if nontrivial:
-        target_permutation = "young:" + ",".join(str(part) for part in nontrivial[0])
-    elif isinstance(slot_specht_partitions, (str, bytes)):
-        selector = str(slot_specht_partitions).strip().lower()
-        if selector in {"nontrivial", "non_trivial", "standard", "mixed", "all_nontrivial"}:
-            target_permutation = "young:nontrivial"
-    return YE3TSpec(
-        carrier="A_s",
-        target_permutation=target_permutation,
-        carrier_options=carrier_options,
-        runtime_status="planned_not_public",
-    ).carrier_policy_report()
 
 
 def _load_representation_config_file(path):

@@ -4,7 +4,7 @@ from ase.build import bulk
 from ye3t_methods import LinearModel
 
 paper = Path(__file__).resolve().parent
-config = {
+cfg_ye3t = config = {
     "metadata": {"schema": "ye3t_config_v1", "name": "paper_ni_native", "status": "publication",
                  "system": {"element": "Ni", "lattice": "fcc", "lattice_parameter_A": 3.508,
                             "repeat": [2,2,2], "first_atom_displacement_A": [.08,-.05,.04]}},

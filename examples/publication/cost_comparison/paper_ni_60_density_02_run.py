@@ -14,7 +14,7 @@ from ase.md.verlet import VelocityVerlet
 from ye3t_methods import LinearModel
 
 workflow = Path(os.environ.get("YE3T_WORKFLOW_ROOT", "~/ye3t-workflows")).expanduser()
-config = {
+cfg_ye3t = config = {
     "metadata": {
         "schema": "ye3t_config_v1", "name": "paper_ni_60_density_md", "status": "stable",
         "system": {"element": "Ni", "crystal": "fcc", "lattice_parameter_A": 3.508,

@@ -17,7 +17,7 @@ from ye3t_methods.studies.ni_linear import load_refit_structures
 example = Path(__file__).resolve().parent
 dataset = example.parents[1] / "data" / "mlearn" / "Ni"
 workflow = Path(os.environ.get("YE3T_WORKFLOW_ROOT", "~/ye3t-workflows")).expanduser()
-config = {
+cfg_ye3t = config = {
     "metadata": {
         "schema": "ye3t_config_v1", "name": "refit_paper_ni_127",
         "status": "long_publication_workflow",

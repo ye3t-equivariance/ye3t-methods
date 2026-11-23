@@ -40,7 +40,7 @@ def make_ye3t_ace_labels(
         target_permutation="trivial",
         validation_scope="counts",
         metadata={
-            "consumer": "ye3t_methods.atomistic.ace.labels.make_ye3t_ace_labels",
+            "consumer": "ye3t_methods.ace.labels.make_ye3t_ace_labels",
             "strict_target_validation": bool(strict_target_validation),
         },
     )

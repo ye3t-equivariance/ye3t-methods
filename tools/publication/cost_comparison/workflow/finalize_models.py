@@ -13,8 +13,8 @@ import numpy as np
 
 import optimize_cached as study
 import radial_screen as radial
-from ye3t_methods.atomistic.ace.lammps_export import export_scalar_bundle_to_lammps
-from ye3t_methods.atomistic.ace.linear_ace import (
+from ye3t_methods.ace.lammps_export import export_scalar_bundle_to_lammps
+from ye3t_methods.ace.linear_ace import (
     LinearACEScalarModelBundle,
     export_scalar_bundle_to_yace,
     load_xyz_structures,
