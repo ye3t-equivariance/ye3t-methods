@@ -22,7 +22,11 @@ def test_presets_resolve_and_survive_serialization(package, kind):
         restored["basis"], YE3TRepresentation.from_config(restored["representation"]),
         restored["runtime"])
     assert resolved.sha256 == serialized.sha256
-    assert resolved.capability_report["basis_create_available"]
+    if package == "ye3t_ace" and kind == "tagged":
+        assert not resolved.capability_report["basis_create_available"]
+        assert "ye3t_methods.Basis" in resolved.capability_report["basis_create_reason"]
+    else:
+        assert resolved.capability_report["basis_create_available"]
     assert tuple(representation.ranks) == (1, 2, 3, 4)
 
 
@@ -107,6 +111,16 @@ def test_presets_evaluate_the_same_rank_four_basis_across_consumers(kind):
     methods = Basis.from_config(config["basis"], representation=rep, runtime=config["runtime"])
     ace = ACEBasis.from_config(config["basis"], representation=rep, runtime=config["runtime"])
     values = methods.create(atoms)
+    if kind == "tagged":
+        with pytest.raises(RuntimeError, match="ye3t_methods.Basis"):
+            ace.create(atoms)
+        with pytest.raises(NotImplementedError, match="ye3t_methods.Basis"):
+            ace.catalogue.plan()
+        with pytest.raises(NotImplementedError, match="ye3t_methods.Basis"):
+            ace.cauchy_compiler_request()
+        assert values.shape == (4, len(methods.labels))
+        assert any(label.as_dict()["N"] == 4 for label in methods.labels)
+        return
     np.testing.assert_allclose(ace.create(atoms), values, atol=2e-11, rtol=2e-11)
     assert values.shape == (4, len(methods.labels))
     assert len(ace.labels) == len(methods.labels)

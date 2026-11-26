@@ -8,6 +8,33 @@ physical independence even when its candidate coupling paths are available.
 Use `preflight_counts(kind="abstract")` to inspect the formal count.
 The fit or descriptor evaluation explicitly requests construction.
 
+## Tagged descriptors and intermediate-content ladders
+
+Start with `tagged_descriptors.py` and `tagged_fit.py` for the complete
+pair-plus-density catalogue. Both explicitly use `tag_realization="pooled_distinct"`,
+one factor per tag, inclusive background and ordered pooling. They pre-count 414
+coordinates across ranks 1-8, with counts 4,43,60,249,10,14,15,19. Independence is
+established within each rank. The fit uses physical-MSE, training-normalized
+ridge and an unpenalized fitted Ni reference energy.
+
+Use `tagged_star_descriptors.py` to supply explicit tag bindings at ranks 1-4.
+Use `tagged_intermediate_ladder.py` to systematically add intermediate Young
+and rotation content while holding input channels fixed. Its rank 6 content
+contains three `q=0,l=3` and three `q=1,l=3` factors, with three retained tags.
+Increasing the block angular cap 1,3,6,9 gives 4,20,32,40 scalar copies with
+local Young type `(3)`, or 10,58,108,124 after adding `(2,1)`. The example shows
+the editable fields, pre-count, canonical labels and actual retained output.
+Core's `examples/tagged_intermediate_ladder.py` shows the count-only procedure.
+See `docs/tagged_basis.rst` for the complete-carrier MP ladder and the
+distinction between block caps and outer-tree intermediates.
+
+Each retained binding is an ordered tuple of distinct `(atom_index, cell_shift)`
+occurrences. These arguments remain explicit during evaluation. A pooled
+variant has its own source-image inventory; it cannot reuse a retained count
+after summing tag tuples.
+
+## Multispecies CPU export and mixed-source compatibility
+
 Use `multispecies_tagged_fit.py` for H/C/O/S/K data, or edit its visible species,
 catalogue and target fields for another system. It contains the complete
 seven-section configuration. Energies are in eV and forces in eV/Angstrom.
@@ -81,13 +108,13 @@ occurs in the shared compiler before coefficient materialization.
 `eta_max_per_rank` limits distinct non-angular identities in a product; it does
 not cap the total physical species/radial dictionary. Preview raw multiplicities
 are before physical-image reduction and can exceed the final descriptor count.
-The exact count uses analytical rules when available and cached exact source
+These compatibility examples use analytical rules when available and cached exact source
 images for other finite selections. Initial counting can therefore construct
 source coefficients; the report identifies that work. Evaluation reuses the
 selected inventory without rank discovery. Use
 `basis.catalogue.repeated_content_summary()` for a coefficient-free structural
-preview. `basis.tensor_product.source_profile="inclusive_moments"` is the
-default. `"distinct_occurrences"` selects singleton tags and a fully distinct
+preview. Their `basis.tensor_product.source_profile="inclusive_moments"` uses
+multiple factors per tag. `"distinct_occurrences"` selects one factor per tag and a fully distinct
 background for supported pooled scalar shifted-Jacobi sources.
 
 For ordinary density using the same shifted-Jacobi radial family, replace

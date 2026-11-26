@@ -53,7 +53,8 @@ def preset_config(kind, *, species, cutoff_A):
         },
     }
     if kind == "tagged":
-        product.update(source_profile="inclusive_moments",
+        product.update(tag_realization="pooled_all_assignments", background_policy="inclusive",
+                       pooling_normalization="ordered",
                        tag_counts_per_rank={1: [1], 2: [2], 3: [2], 4: [2]})
     elif kind == "shell_density":
         radial.update(
@@ -74,6 +75,8 @@ def preset_config(kind, *, species, cutoff_A):
             },
             "intermediates": {"young_kappa": "all_valid",
                               "block_rotation": {"policy": "all_valid"}},
+            **({"source_sectors": {"young_lambda": "symmetric_only", "L": [0]}}
+               if kind == "tagged" else {}),
         },
         "basis": {
             "single_factors": {"species": list(species), "radial": radial,
@@ -285,8 +288,28 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
     _keys(raw, {"tensor_product", "catalogue", "single_factors"},
           f"basis.components.{name}")
     product = raw["tensor_product"]
-    _keys(product, {"kind", "tag_counts_per_rank", "source_profile"}, f"{name}.tensor_product")
+    _keys(product, {"kind", "tag_counts_per_rank", "source_profile", "tag_realization",
+                    "background_policy", "pooling_normalization"}, f"{name}.tensor_product")
     kind = product.get("kind")
+    realization = product.get("tag_realization")
+    source_settings = {}
+    if realization is not None:
+        if kind != "tagged" or realization not in {"retained", "pooled_distinct", "pooled_all_assignments"}:
+            raise ValueError("tag_realization requires tagged products and retained, pooled_distinct, or pooled_all_assignments.")
+        background = product.get("background_policy", "inclusive")
+        pooling = product.get("pooling_normalization", "ordered")
+        if background not in {"inclusive", "tag_excluded", "fully_distinct"}:
+            raise ValueError("Unknown tagged background_policy.")
+        if pooling not in {"ordered", "unordered"}:
+            raise ValueError("pooling_normalization must be ordered or unordered.")
+        if realization == "pooled_all_assignments" and background != "inclusive":
+            raise ValueError("pooled_all_assignments requires inclusive background.")
+        if "source_profile" in product:
+            raise ValueError("Explicit tag_realization uses background_policy; omit historical source_profile.")
+        source_settings = {"tag_realization": realization, "background_policy": background,
+                           "pooling_normalization": pooling}
+    elif "background_policy" in product or "pooling_normalization" in product:
+        raise ValueError("background_policy and pooling_normalization require explicit tag_realization.")
     profile = product.get("source_profile", "inclusive_moments")
     profiles = {"inclusive_moments": "B", "distinct_occurrences": "A", "A": "A", "B": "B"}
     if not isinstance(profile, str) or profile not in profiles:
@@ -329,6 +352,9 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
         if profile == "A" and any(size != 1 for patterns in role_partitions.values()
                                    for pattern in patterns for size in pattern):
             raise ValueError("distinct_occurrences uses singleton tags; retained role block sizes must be one.")
+        if realization is not None and any(size != 1 for patterns in role_partitions.values()
+                                           for pattern in patterns for size in pattern):
+            raise ValueError("V5 tagged realizations require one primitive factor per tag.")
     explicit = None
     generated = tuple(catalogue.get("generated_ranks", ranks))
     if (any(type(rank) is not int for rank in generated) or
@@ -337,7 +363,7 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
     if "generated_ranks" in catalogue and "explicit_labels" not in catalogue:
         raise ValueError("generated_ranks selects the generated part of an explicit/generated union.")
     if "explicit_labels" in catalogue:
-        if kind != "tagged" or representation.L != 0 or radial["family"] != "shifted_jacobi":
+        if kind != "tagged" or (realization is None and representation.L != 0) or radial["family"] != "shifted_jacobi":
             raise NotImplementedError("Aligned explicit labels currently require scalar shifted-Jacobi density or tagged products.")
         if any("neighbor_species" not in channel for channel in chemical_channels):
             raise ValueError("Explicit chemical labels require explicit or one-hot chemistry.")
@@ -380,7 +406,7 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
 
     angular_patterns = None
     if "angular_patterns_by_rank" in catalogue:
-        if kind != "tagged" or representation.L != 0:
+        if kind != "tagged" or (realization is None and representation.L != 0):
             raise ValueError("Explicit angular patterns currently require a scalar tagged basis.")
         raw_patterns = _integer_key_map(catalogue["angular_patterns_by_rank"],
                                         f"{name}.angular_patterns_by_rank")
@@ -427,7 +453,7 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
 
     chemical_patterns = None
     if "chemical_patterns_by_rank" in catalogue:
-        if kind != "tagged" or representation.L != 0:
+        if kind != "tagged" or (realization is None and representation.L != 0):
             raise ValueError("chemical_patterns_by_rank currently requires a scalar tagged catalogue; zero tags selects density products.")
         chemical_patterns = {}
         for key, rows in catalogue["chemical_patterns_by_rank"].items():
@@ -497,6 +523,7 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
         "source_block_partitions_by_rank": {rank: [list(row) for row in partitions[rank]] for rank in ranks},
         "repeated_content_min": repeated,
         "tag_counts_per_rank": tags,
+        **source_settings,
         **({"source_profile": profile} if profile != "B" else {}),
         **({"chemical_patterns_by_rank": chemical_patterns} if chemical_patterns is not None else {}),
         **({"angular_patterns_by_rank": angular_patterns}
@@ -712,6 +739,11 @@ def resolve_basis_config(config, representation, runtime, *,
             component_status[component["name"]] = "unsupported_tagged_source_family"
         elif component["chemical_kind"] not in {"explicit", "one_hot"}:
             component_status[component["name"]] = "unsupported_tagged_chemistry"
+        elif component.get("tag_realization") is not None:
+            component_status[component["name"]] = (
+                "tagged_star_v5_available" if resolved_rep.group in {"O3", "SO3"}
+                and resolved_rep.factorization == "cauchy" and resolved_rep.subspace == "full"
+                else "unsupported_tagged_symmetry_or_factorization")
         elif (resolved_rep.group != "O3"
               or (resolved_rep.L == 0 and resolved_rep.parity != "even")
               or resolved_rep.factorization != "cauchy" or resolved_rep.subspace != "full"
@@ -769,7 +801,13 @@ def resolve_basis_config(config, representation, runtime, *,
         evaluator in {"auto", "torch"} and neighbors in {"auto", "ase"} and
         components[0]["chemical_kind"] in {"explicit", "one_hot", "fixed_embedding"}
     )
-    create_available = (tagged_scalar_available or tagged_multipole_available or
+    tagged_star_available = (len(components) == 1 and
+                             component_status[components[0]["name"]] == "tagged_star_v5_available" and
+                             device == "cpu" and evaluator in {"auto", "reference", "native_cpu"} and
+                             cache.get("mode", "auto") in {"auto", "off"} and
+                             neighbors in {"auto", "ase"})
+    create_available = (tagged_star_available or
+                        tagged_scalar_available or tagged_multipole_available or
                         ordinary_pace_available or ordinary_covariant_available)
     component_runtime = {}
     if len(components) > 1:
@@ -790,15 +828,19 @@ def resolve_basis_config(config, representation, runtime, *,
                 "basis_create_available": local_capability["basis_create_available"],
             }
         create_available = (resolved_rep.L == 0 and resolved_rep.parity == "even" and
+                            not any("tag_realization" in row for row in components) and
                             any(row["kind"] == "density" for row in components) and
                             any(row["kind"] == "tagged" for row in components) and
                             all(row["basis_create_available"] for row in component_capabilities))
     selected_evaluator = ("native_cpu" if evaluator == "native_cpu" and create_available else
+                          "auto" if tagged_star_available and evaluator == "auto" else
+                          "reference" if tagged_star_available else
                           "torch" if ordinary_pace_available or ordinary_covariant_available else
                           "reference" if tagged_multipole_available else
                           "reference" if tagged_scalar_available else
                           "component_local" if len(components) > 1 and create_available else None)
     selected_neighbors = (neighbors if ordinary_pace_available and evaluator == "native_cpu" else
+                          "ase" if tagged_star_available else
                           "ase" if ordinary_pace_available or ordinary_covariant_available else
                           "ase" if tagged_multipole_available else
                           neighbors if tagged_scalar_available and (evaluator == "native_cpu" or neighbors == "ase") else
@@ -816,6 +858,10 @@ def resolve_basis_config(config, representation, runtime, *,
         "coefficient_materialization_performed": False,
         "basis_create_available": create_available,
         "basis_create_reason": None if create_available else
+            "Combining explicit V5 tagged source components requires combined readout integration"
+            if len(components) > 1 and any("tag_realization" in row for row in components) else
+            "V5 tagged sources require CPU auto/reference/native_cpu evaluation, ASE neighbors and cache auto/off"
+            if "tagged_star_v5_available" in component_status.values() else
             "Multi-component covariant combination is not supported by Basis.combine"
             if len(components) > 1 and resolved_rep.L > 0
             else
@@ -1423,7 +1469,17 @@ def _tagged_carrier_catalogue_config(component, representation, record_cap):
            if len(ranks) == 1 else
            {"tag_counts_by_rank": component["tag_counts_per_rank"]}),
         "input_Lmax": representation["parent"]["L"],
-        "max_records_per_rank": record_cap,
+        **({"angular_basis_backend": "normalized_cg_paths_v1",
+            "target_Ls": [representation["parent"]["L"]]}
+           if "tag_realization" in component else {}),
+        **({"source_sectors": representation["source_sectors"]}
+           if "tag_realization" in component and "source_sectors" in representation else {}),
+        **({"intermediate_selection": representation["intermediates"]}
+           if "tag_realization" in component and representation["intermediates"] != {
+               "young_kappa": "all_valid", "block_rotation": {"policy": "all_valid"}} else {}),
+        **({key: component[key] for key in ("angular_patterns_by_rank", "chemical_patterns_by_rank")
+            if key in component} if "tag_realization" in component else {}),
+        "max_records_per_rank": None if "tag_realization" in component else record_cap,
         **{name: {str(rank): values[str(rank)] for rank in ranks}
            for name, values in representation["uncoupled_factor_inputs"].items()
            if name in {"eta_max_per_rank", "retained_max_per_rank"}},

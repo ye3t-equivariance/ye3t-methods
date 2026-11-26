@@ -13,10 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]/"examples"/"quickstart"
 @pytest.fixture(scope="module", params=["ase_descriptors.py", "tagged_descriptors.py"])
 def scalar_example(request):
     if request.param == "tagged_descriptors.py":
-        import os
-        from ye3t_methods.atomistic.tagged_cauchy_native import _bundled_native_library_path
-        if not (os.environ.get("YE3T_TAGGED_C_API_LIBRARY") or _bundled_native_library_path()):
-            pytest.skip("requires optional native tagged C ABI library")
         from ye3t.runtime.execution_plan import native_execution_plan_capabilities
         if not native_execution_plan_capabilities()["cpu"]:
             pytest.skip("requires native ye3t polynomial extension")
@@ -39,9 +35,15 @@ def test_scalar_examples_cover_ranks_and_physical_intermediates(scalar_example):
     assert config["representation"]["parent"] == {"young_lambda": "(N)", "L": 0, "parity": "even"}
     if config["basis"]["tensor_product"]["kind"] == "tagged":
         assert basis.backend == "native_cpu"
-        assert any(tuple(tuple(kappa) for kappa in raw["label"]["block_kappas"]) == ((1,1),(1,1))
-                   and tuple(raw["label"]["block_Lambdas"]) == (1,1)
-                   for label in labels for raw in label["compiler_raw_opportunities"])
+        plan = basis.catalogue.plan()
+        assert plan.preflight_counts()["count"] == len(labels) == 414
+        assert [row["label"]["coordinate_id"] for row in plan.iter_labels()] == [
+            row["compiler_descriptor"]["label"]["coordinate_id"] for row in labels]
+        # Inspect the original retained opportunities separately from the
+        # canonical independent pair-image coordinates used by the descriptors.
+        assert any(tuple(tuple(kappa) for kappa in row["label"]["block_kappas"]) == ((1, 1), (1, 1))
+                   and tuple(row["label"]["block_Lambdas"]) == (1, 1)
+                   for row in plan.iter_labels(kind="abstract"))
 
 
 def test_scalar_example_rotation_inversion_and_atom_permutation(scalar_example):

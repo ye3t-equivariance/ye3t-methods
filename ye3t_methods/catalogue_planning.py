@@ -33,7 +33,7 @@ def _catalogue_plan_request(resolution, *, maximum_fixed_contents=4096):
                        "metadata": {"selected_typed_alpha": component["selected_typed_alpha"]}}
             groups = ({"request": request, "center": None, "physical_domain": "unproved",
                        "reason": "ordered_phi_physical_image_unproved"},)
-        elif "explicit_contents" in component:
+        elif "explicit_contents" in component and "tag_realization" not in component:
             groups = tuple({"request": _explicit_tagged_request(payload, component, center),
                             "center": center, "physical_domain": "pooled_tagged_source"} for center in species)
         elif kind == "density":
@@ -49,14 +49,34 @@ def _catalogue_plan_request(resolution, *, maximum_fixed_contents=4096):
                        "physical_domain": "independent_density_moments" if proved else "unproved",
                        **({"reason": status if status != "exact_density_fixed_content" else
                                      "density_primitive_independence_unproved"} if not proved else {})},)
-        elif status == "tagged_carrier_raw_opportunities_available":
+        elif status in {"tagged_carrier_raw_opportunities_available", "tagged_star_v5_available"}:
             record_counts = _record_counts(component["ranks"], candidates[name])
-            request = tagged_cauchy_carriers_request(
-                catalogue=_tagged_carrier_catalogue_config(component, representation, max(record_counts.values())),
-                species=species,
-            )
-            groups = ({"request": request, "center": None,
-                       "physical_domain": {"kind": "retained_tagged_source", "target_rotation": target}},)
+            catalogue = _tagged_carrier_catalogue_config(component, representation, max(record_counts.values()))
+            centers = species if "explicit_contents" in component else (None,)
+            groups = []
+            for center in centers:
+                selected_catalogue = dict(catalogue)
+                if "explicit_contents" in component:
+                    additions = {}
+                    for row in component["explicit_contents"]:
+                        if row["center"] == center:
+                            additions.setdefault(str(row["rank"]), []).append(
+                                {key: value for key, value in row.items() if key not in {"rank", "center"}})
+                    selected_catalogue.update(additional_source_contents_by_rank=additions,
+                                              generated_ranks=component["generated_ranks"])
+                request = tagged_cauchy_carriers_request(
+                    catalogue=selected_catalogue,
+                    species=species,
+                    **({key: component[key] for key in ("tag_realization", "background_policy", "pooling_normalization")}
+                       if "tag_realization" in component else {}),
+                    **({"rotation_group": representation["group"]} if "tag_realization" in component else {}),
+                    **({"target_Ls": (target["L_R"],),
+                        "target_parity": target["parity"] if representation["group"] == "O3" else None}
+                       if "tag_realization" in component else {}),
+                )
+                groups.append({"request": request, "center": center,
+                               "physical_domain": {"kind": "retained_tagged_source", "target_rotation": target}})
+            groups = tuple(groups)
         else:
             record_counts = _record_counts(component["ranks"], candidates[name])
             catalogue = {key: component[key] for key in (

@@ -1150,9 +1150,11 @@ class TaggedArmEvaluator:
     checking the imaginary part is at most 1e-12) - the exact pooled
     feature basis under S_k tag relabeling, which already drops unsupported
     descriptors internally and is the identity when there are no edge tags
-    (role_dimension 1). Passing ``use_pooled_basis=False`` falls back to
-    the plain supported-descriptor selection (no pooling) as a diagnostic
-    alternative. Features are the concatenation across contents in the
+    (role_dimension 1). Passing ``use_pooled_basis=False`` selects the original
+    supported coefficient coordinates for diagnostics. Geometric evaluation
+    still sums the tag assignments in either coordinate view. Explicit
+    retained bindings use ``tag_realization='retained'`` in the V5 source
+    workflow. Features are the concatenation across contents in the
     order given ("the descriptor offset table"). Edge primitives are
     computed once per structure over the shared global channel space and
     gathered (not recomputed) into each content's own channel order.

@@ -13,8 +13,11 @@ import numpy as np
 from .atomistic.cache.linear_regression import cached_linear_geometry_row
 
 
-def _scalar_geometry_row(basis, atoms, forces, stress):
+def _scalar_geometry_row(basis, atoms, forces, stress, *, bindings=None):
     """Adapt existing analytic source rows to the same compiler column order."""
+    if basis.source == "tagged_star":
+        from .tagged_star import design
+        return design(basis, atoms, bindings, forces=forces, stress=stress)
     if hasattr(basis, "_center_selection"):
         if basis._runtime_basis.source == "tagged_cauchy_image":
             from .basis_selection import selected_geometry_row
@@ -122,7 +125,7 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
 
     basis = model.basis
     labels = basis.labels  # Canonical materialization resolves the physical image.
-    if basis.source not in {"density", "tagged_cauchy_image", "shell_density"}:
+    if basis.source not in {"density", "tagged_cauchy_image", "shell_density", "tagged_star"}:
         raise ValueError("physical_mse currently supports scalar density, tagged and shell bases.")
     normalization = request.get("coefficient_penalty", "raw") == "training_normalized"
     reference_weights = request.get("normalization_weights") or {
@@ -154,8 +157,14 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
         fit_weights[:, 2])
     if not frames or not labels:
         raise ValueError("Fitting requires nonempty structures and independent scalar features.")
+    bindings = request.get("_bindings_by_structure")
+    bindings = (None,) * len(frames) if bindings is None else tuple(bindings)
+    if len(bindings) != len(frames):
+        raise ValueError("Fit bindings must contain one mapping per structure.")
     species = basis.elements
-    species_resolved = not hasattr(basis, "_center_selection") and (
+    v5_center_selected = basis.source == "tagged_star" and any(
+        center is not None for center, block in basis._tagged_star_blocks)
+    species_resolved = not hasattr(basis, "_center_selection") and not v5_center_selected and (
         getattr(basis, "_compiler_scalar", False) or basis.source != "density")
     feature_count = len(labels) * (len(species) if species_resolved else 1)
     fit_offsets = request["fit_E0"]
@@ -201,7 +210,8 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
     for index, atoms in enumerate(frames):
         row = _scalar_geometry_row(basis, atoms,
             bool(fit_weights[index, 1] or reference_rows[index, 1]),
-            bool(fit_weights[index, 2] or reference_rows[index, 2]))
+            bool(fit_weights[index, 2] or reference_rows[index, 2]),
+            **({"bindings": bindings[index]} if basis.source == "tagged_star" else {}))
         fold = folds[index]
         blocks = []
         for column, (kind, key) in enumerate(zip(kinds, keys)):
@@ -326,7 +336,10 @@ def fit_physical_linear_model(model, structures, request, *, regressor=None):
         source_runtime = basis._descriptor.ace_descriptor.calculator.evaluator.site_basis.source_runtime_report()
         metadata["source_runtime"] = source_runtime
         basis._resolved["source_runtime"] = dict(source_runtime)
-    if getattr(basis, "_compiler_scalar", False):
+    if basis.source == "tagged_star":
+        model._fitted = {"kind": "tagged_star_scalar_v5", "beta": beta[:feature_count].tolist(),
+                         "fit_metadata": metadata}
+    elif getattr(basis, "_compiler_scalar", False):
         metadata["compiler_hash"] = basis._shell_compiler_hash
         weights = beta[:feature_count]
         if hasattr(basis, "_center_selection"):

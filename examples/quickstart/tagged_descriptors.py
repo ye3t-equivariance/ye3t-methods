@@ -1,8 +1,10 @@
 """Scalar tagged YE3T descriptors from ASE, ranks one to eight.
 
-Edit radial counts, angular patterns and complete-channel partitions to change
-the input basis. The scalar output includes nontrivial intermediate Young and
-angular types. Install the native ye3t backend.
+The complete density-plus-two-tag catalogue has 414 coordinates, independent
+within each rank. Edit radial/angular limits to change the input channels.
+Each explicit tag carries one factor; the background remains inclusive.
+For a nested selection of intermediate Young/rotation types with retained
+tags, see tagged_intermediate_ladder.py. Install the native ye3t backend.
 """
 from ase.build import bulk
 from ye3t import YE3TRepresentation
@@ -39,30 +41,36 @@ cfg_ye3t = config = {
         },
         'tensor_product': {
             'kind': 'tagged',
-            'source_profile': 'inclusive_moments',  # Or 'distinct_occurrences'.
-            'tag_counts_per_rank': {1: [1], 2: [2], 3: [2], 4: [2], 5: [2], 6: [2], 7: [2], 8: [2]},
+            'tag_realization': 'pooled_distinct',
+            'background_policy': 'inclusive',
+            'pooling_normalization': 'ordered',
+            'tag_counts_per_rank': {
+                1: [0], 2: [0, 2], 3: [0, 2], 4: [0, 2],
+                5: [0, 2], 6: [0, 2], 7: [0, 2], 8: [0, 2]},
         },
         'catalogue': {
             'nmax_per_rank': {1: 4, 2: 3, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
+            # Every channel-content partition is admitted; no angular-word filter.
             'source_block_partitions_by_rank': {
                 1: [[1]],
                 2: [[2], [1, 1]],
-                3: [[3], [2, 1]],
-                4: [[4], [2, 2]],
-                5: [[3, 2]],
-                6: [[4, 2]],
-                7: [[5, 2]],
-                8: [[6, 2]],
-            },
-            'angular_patterns_by_rank': {
-                1: [[0]],
-                2: [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4]],
-                3: [[0, 0, 0], [0, 1, 1], [0, 2, 2]],
-                4: [[0, 0, 0, 0], [0, 0, 1, 1], [1, 1, 1, 1], [0, 0, 2, 2]],
-                5: [[0, 0, 0, 1, 1]],
-                6: [[0, 0, 0, 0, 1, 1]],
-                7: [[0, 0, 0, 0, 0, 1, 1]],
-                8: [[0, 0, 0, 0, 0, 0, 1, 1]],
+                3: [[3], [2, 1], [1, 1, 1]],
+                4: [[4], [3, 1], [2, 2], [2, 1, 1], [1, 1, 1, 1]],
+                5: [[5], [4, 1], [3, 2], [3, 1, 1], [2, 2, 1],
+                    [2, 1, 1, 1], [1, 1, 1, 1, 1]],
+                6: [[6], [5, 1], [4, 2], [4, 1, 1], [3, 3], [3, 2, 1],
+                    [3, 1, 1, 1], [2, 2, 2], [2, 2, 1, 1], [2, 1, 1, 1, 1],
+                    [1, 1, 1, 1, 1, 1]],
+                7: [[7], [6, 1], [5, 2], [5, 1, 1], [4, 3], [4, 2, 1],
+                    [4, 1, 1, 1], [3, 3, 1], [3, 2, 2], [3, 2, 1, 1],
+                    [3, 1, 1, 1, 1], [2, 2, 2, 1], [2, 2, 1, 1, 1],
+                    [2, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1]],
+                8: [[8], [7, 1], [6, 2], [6, 1, 1], [5, 3], [5, 2, 1],
+                    [5, 1, 1, 1], [4, 4], [4, 3, 1], [4, 2, 2], [4, 2, 1, 1],
+                    [4, 1, 1, 1, 1], [3, 3, 2], [3, 3, 1, 1], [3, 2, 2, 1],
+                    [3, 2, 1, 1, 1], [3, 1, 1, 1, 1, 1], [2, 2, 2, 2],
+                    [2, 2, 2, 1, 1], [2, 2, 1, 1, 1, 1], [2, 1, 1, 1, 1, 1, 1],
+                    [1, 1, 1, 1, 1, 1, 1, 1]],
             },
         },
     },
@@ -85,6 +93,8 @@ representation = YE3TRepresentation.from_config(config["representation"])
 basis = Basis.from_config(config["basis"], representation=representation, runtime=config["runtime"])
 planned = basis.catalogue.plan().preflight_counts()
 print("catalogue status / count / bound", planned["status"], planned["count"], planned["upper_bound"])
+# Expected count 414, with ranks 1-8 contributing4,43,60,249,10,14,15,19.
+# This is a sum of per-rank independent inventories; ranks are not reduced together.
 descriptors = basis.create(atoms)
 
 print(basis)

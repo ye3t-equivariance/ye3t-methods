@@ -1,6 +1,8 @@
 """Fit a scalar tagged Ni potential with ranks one through eight.
 
-The colocated labeled structures are a recorded subset of the paper dataset.
+The complete density-plus-two-tag catalogue has 414 coordinates across ranks 1-8,
+independent within each rank. Each tag carries one factor and uses inclusive
+background context. The colocated labeled structures are a recorded subset of the paper dataset.
 Replace the two input paths for another fit; the complete paper refitting
 workflow is in publication/cost_comparison/refit_paper_ni.py. Outputs go under
 ~/ye3t-workflows or YE3T_WORKFLOW_ROOT. Requires a native installation.
@@ -45,35 +47,42 @@ cfg_ye3t = config = {
         },
         'tensor_product': {
             'kind': 'tagged',
-            'source_profile': 'inclusive_moments',
-            'tag_counts_per_rank': {1: [1], 2: [2], 3: [2], 4: [2], 5: [2], 6: [2], 7: [2], 8: [2]},
+            'tag_realization': 'pooled_distinct',
+            'background_policy': 'inclusive',
+            'pooling_normalization': 'ordered',
+            'tag_counts_per_rank': {
+                1: [0], 2: [0, 2], 3: [0, 2], 4: [0, 2],
+                5: [0, 2], 6: [0, 2], 7: [0, 2], 8: [0, 2]},
         },
         'catalogue': {
             # Ranks/angular limits inherit representation; radial counts are physical.
             'nmax_per_rank': {1: 4, 2: 3, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1},
+            # Every channel-content partition is admitted; no angular-word filter.
             'source_block_partitions_by_rank': {
                 1: [[1]],
                 2: [[2], [1, 1]],
-                3: [[3], [2, 1]],
-                4: [[4], [2, 2]],
-                5: [[3, 2]],
-                6: [[4, 2]],
-                7: [[5, 2]],
-                8: [[6, 2]],
-            },
-            'angular_patterns_by_rank': {
-                1: [[0]],
-                2: [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4]],
-                3: [[0, 0, 0], [0, 1, 1], [0, 2, 2]],
-                4: [[0, 0, 0, 0], [0, 0, 1, 1], [1, 1, 1, 1], [0, 0, 2, 2]],
-                5: [[0, 0, 0, 1, 1]],
-                6: [[0, 0, 0, 0, 1, 1]],
-                7: [[0, 0, 0, 0, 0, 1, 1]],
-                8: [[0, 0, 0, 0, 0, 0, 1, 1]],
+                3: [[3], [2, 1], [1, 1, 1]],
+                4: [[4], [3, 1], [2, 2], [2, 1, 1], [1, 1, 1, 1]],
+                5: [[5], [4, 1], [3, 2], [3, 1, 1], [2, 2, 1],
+                    [2, 1, 1, 1], [1, 1, 1, 1, 1]],
+                6: [[6], [5, 1], [4, 2], [4, 1, 1], [3, 3], [3, 2, 1],
+                    [3, 1, 1, 1], [2, 2, 2], [2, 2, 1, 1], [2, 1, 1, 1, 1],
+                    [1, 1, 1, 1, 1, 1]],
+                7: [[7], [6, 1], [5, 2], [5, 1, 1], [4, 3], [4, 2, 1],
+                    [4, 1, 1, 1], [3, 3, 1], [3, 2, 2], [3, 2, 1, 1],
+                    [3, 1, 1, 1, 1], [2, 2, 2, 1], [2, 2, 1, 1, 1],
+                    [2, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1]],
+                8: [[8], [7, 1], [6, 2], [6, 1, 1], [5, 3], [5, 2, 1],
+                    [5, 1, 1, 1], [4, 4], [4, 3, 1], [4, 2, 2], [4, 2, 1, 1],
+                    [4, 1, 1, 1, 1], [3, 3, 2], [3, 3, 1, 1], [3, 2, 2, 1],
+                    [3, 2, 1, 1, 1], [3, 1, 1, 1, 1, 1], [2, 2, 2, 2],
+                    [2, 2, 2, 1, 1], [2, 2, 1, 1, 1, 1], [2, 1, 1, 1, 1, 1, 1],
+                    [1, 1, 1, 1, 1, 1, 1, 1]],
             },
         },
     },
     'runtime': {
+        'construction': {'backend': 'auto'},
         'evaluator': 'native_cpu',  # Also 'torch' or 'auto'.
         'neighbors': 'ase',
         'cache': {'mode': 'auto'},

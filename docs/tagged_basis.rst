@@ -1,6 +1,98 @@
 Tagged physical-image basis
 ===========================
 
+Explicit V5 source realizations
+-------------------------------
+
+New workflows select ``basis.tensor_product.tag_realization`` explicitly:
+``retained`` evaluates the supplied ordered tuple of distinct atom/image
+occurrences; ``pooled_distinct`` sums injective tag assignments;
+``pooled_all_assignments`` uses the compiler's ordinary-density equivalent.
+The latter accepts inclusive background only. ``background_policy`` defaults
+to ``inclusive`` and ``pooling_normalization`` defaults to ``ordered``.
+Each explicit tag supplies one primitive factor. Historical configs without
+``tag_realization`` retain their saved meanings.
+Pooled independent image coordinates use the compiler's canonical normalized
+maps. Their analytical source lift records the relation to sums of retained
+coordinates; individual columns can therefore have different normalization.
+Readout conversion must use that compiler map.
+
+For a retained source, supply ``bindings={s: {center: occurrences}}`` to
+``Basis.create``. Here ``s`` is the tag count and each ordered occurrence is
+``(atom_index, (shift_x, shift_y, shift_z))``. Distinct images of one base atom
+are distinct occurrences. Missing centers produce exact zero rows; the
+adapter never supplies a tuple for a missing center. Zero tags require no
+binding. Pooled modes accept no retained binding. ``create_many`` and
+``LinearModel.fit`` accept one binding mapping per structure;
+``LinearModel.predict`` accepts the mapping for that structure. An ASE
+calculator can retain an explicit mapping through ``bindings=``.
+
+``representation.source_sectors`` selects the complete active tag carriers.
+For scalar energy fitting select ``young_lambda="symmetric_only", L=[0]``.
+General descriptor evaluation preserves all compiler-packed tableau and
+magnetic components. Total-energy fitting rejects nontrivial tag outputs and
+nonzero angular momentum. ``SO3`` applies no parity filter; existing ``O3``
+requests retain their parity selection. Independent counts refer to each
+primitive rank. Unsupported physical-image counts stop normal compilation
+and fitting without numerical rank discovery.
+
+The explicit source route supports CPU reference/native evaluation. Configured
+``model.fit.objective="physical_mse"`` uses the shared streamed ridge fitter,
+including training-only normalized coefficient penalties and fitted unpenalized
+species reference energies. A fit of separate species offsets requires
+independent training compositions. The direct ``source_default`` ridge route
+uses fixed reference energies. Embedded model artifacts retain the compiled source
+blocks and replay without constructing their coefficients. See
+``examples/quickstart/tagged_star_descriptors.py`` for a visible rank-one-to-four
+configuration and explicit occurrence arguments.
+Force design rows differentiate each compiler block separately. Linear
+prediction contracts the fitted weights with the scalar outputs before one
+combined position/strain derivative, reusing the same compiled maps.
+``evaluator="auto"`` chooses the installed Core native CPU runtime when
+available and otherwise uses reference execution. Planning does not load or
+build the runtime. Native LAMMPS export is unavailable for this source and
+``export_lammps`` refuses before writing an artifact. ACE's carrier-graph
+workflow supports V5 sources; standalone ACE linear basis construction directs
+these explicit modes to the Methods public workflow.
+
+Pooled and retained quickstarts
+------------------------------
+
+``examples/quickstart/tagged_descriptors.py`` and ``tagged_fit.py`` use the
+complete V5 pair-plus-density image: one factor per tag, ordered distinct-tag
+pooling, inclusive background, zero tags at rank 1 and zero/two tags at higher
+ranks. The radial counts 4,3,2,2,1,1,1,1 and angular caps 0,4,2,2,1,1,1,1 give
+414 coordinates, with per-rank counts 4,43,60,249,10,14,15,19. Pre-counting
+requires neither coupling coefficients nor source-image factorization.
+The fit preserves its physical energy/force objective, training-normalized
+ridge penalty and learned species reference energy. The summed inventory
+carries no additional cross-rank independence claim.
+
+``tagged_star_descriptors.py`` supplies explicit tag bindings at ranks 1-4.
+``tagged_intermediate_ladder.py`` demonstrates systematic intermediate
+selection at rank 6 with positive primitive angular degree3. It fixes two
+radial channels with repeated-channel sizes ``[3,3]``, three retained tags,
+inclusive background and a scalar/trivial-tag output. Increasing
+``representation.intermediates.block_rotation.Lambda_block_max_per_rank[6]``
+through 1,3,6,9 gives 4,20,32,40 copies with local ``kappa=(3)``. Adding
+``(2,1)`` under ``young_kappa.by_block_size[3]`` gives 10,58,108,124 copies.
+The selected canonical coordinates form nested sets before materialization.
+The example calls the same plan for its count and labels, then evaluates
+exactly those coordinates using ``bindings=``.
+
+This angular bound applies to repeated-channel blocks. Retain primitive
+channels, background and output sectors while comparing rungs; vary primitive
+angular bandwidth in a separate ablation. For MP source inventories with all
+tag types and ``L=0,1,2``, the three local Young rungs ``(3)``, plus ``(2,1)``,
+plus ``(1,1,1)`` give 114,988,1176 multiplets at angular cap 3. Preserve every
+tableau and magnetic component of the selected carriers. Core's
+``examples/tagged_intermediate_ladder.py`` demonstrates the count-only
+procedure; the Methods example evaluates scalar coordinates with retained tags.
+
+The compatibility export and mixed-radial examples below use their explicitly
+configured source families. Their source choices and export formats are
+separate from these V5 quickstarts.
+
 The tagged route keeps explicitly selected neighbor roles through coupling
 and constructs globally invariant scalar coordinates. For a configured linear
 fit, use ``ye3t.YE3TRepresentation`` with ``Basis.from_config`` and
@@ -27,8 +119,9 @@ The exact selected full-``M`` physical-image basis and a per-atom linear fit
 are available for the CPU reference route with ``L>0`` below. Symmetry tests
 currently cover ``L=1,2,3``.
 
-For depth-one scalar stars, ``basis.tensor_product.source_profile`` selects
-the physical source. ``"inclusive_moments"`` is the default: several factors
+For compatibility configurations without ``tag_realization``,
+``basis.tensor_product.source_profile`` selects the depth-one scalar source.
+``"inclusive_moments"`` is the compatibility default: several factors
 may share one tag and background density products allow repeated occurrences.
 ``"distinct_occurrences"`` assigns one factor to each tag and requires all
 remaining factors to use distinct occurrences, also distinct from the tags.
@@ -95,22 +188,18 @@ labels through the same plan:
    independent = plan.preflight_counts()
    labels = tuple(plan.iter_labels(kind="independent_physical"))
 
-For a new scalar fit, construct ``ye3t.YE3TRepresentation`` and pass it to
-``Basis.from_config`` before fitting ``LinearModel``. The seven-section
-``examples/quickstart/tagged_fit.py`` demonstrates this path. Its
-``basis.catalogue.angular_patterns_by_rank`` explicitly selects the
-input angular patterns at ranks 1–8, including the rank-four ``(1,1,1,1)``
-pattern and repeated source blocks. Its scalar features include columns
-with nontrivial local Young partitions ``(1,1)`` and
-nonzero block angular outputs ``(1,1)``, while the final energy has ``L=0``.
+For a new scalar fit, use the explicit V5 realization in
+``examples/quickstart/tagged_fit.py`` described above. Compatibility catalogues
+can select input angular words using ``basis.catalogue.angular_patterns_by_rank``.
 The field accepts a nonempty list
 of unique rank-length patterns for every selected rank, with angular degrees
 within that rank's ``lmax_per_rank``. It currently applies to scalar tagged
 bases only. Omitting it asks the compiler for every permitted pattern up to
-the angular cap and can change the fitted column set. The example's
-``native_cpu`` evaluator requires the installed tagged C ABI library.
+the angular cap and can change the fitted column set. Explicit V5 workflows use
+Core's native execution-plan runtime for ``native_cpu``; compatibility models
+can require the tagged C ABI library associated with their export format.
 
-``examples/long/tagged_fit_large.py`` expands this catalogue to 691 independent
+``examples/long/tagged_fit_large.py`` uses a compatibility catalogue with 691 independent
 features with additional high-rank radial channels and a rank-four
 ``(2,2,2,2)`` angular pattern. It uses the same public workflow and includes a
 complete fit/save/reload test. Allow substantial initial compilation time.

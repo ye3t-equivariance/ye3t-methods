@@ -467,6 +467,8 @@ class FeatureLabel:
 
     def __str__(self):
         fields = self._details
+        if self.source == "tagged_star":
+            return f"[{self.feature_index}] {self.identity}"
         if self.source == "portable_linear":
             return (f"[{self.feature_index}] B N={fields['N']} L=0 "
                     f"{fields['branch']} {self.identity}")
@@ -1254,6 +1256,10 @@ class Basis:
         component = self._resolved["components"][0]
         if component["kind"] != "tagged":
             raise ValueError("A Cauchy compiler request requires a tagged component.")
+        if "tag_realization" in component:
+            request = self.catalogue.plan().to_dict()["request"]
+            groups = request["components"][0]["groups"]
+            return groups[0]["request"] if len(groups) == 1 else request
         from ye3t.couplings import tagged_cauchy_image_request
 
         if "explicit_contents" in component:
@@ -1488,6 +1494,10 @@ class Basis:
             self._resolved["construction_resolution_sha256"] = self._resolution.sha256
             return
         component = self._resolved["components"][0]
+        if "tag_realization" in component:
+            from .tagged_star import materialize
+            materialize(self)
+            return
         if component["kind"] == "density":
             if self._resolved["representation"]["parent"]["L"] > 0:
                 if ordinary_catalogue is not None:
@@ -2072,11 +2082,14 @@ class Basis:
     def resolved(self):
         return deepcopy(self._resolved)
 
-    def create(self, atoms, *, derivatives=False):
+    def create(self, atoms, *, derivatives=False, bindings=None):
         """Evaluate descriptors; optionally return their position derivatives.
 
         By default return the descriptor array: ``[atom, feature]`` for scalar
         bases and ``[atom, multiplet, m]`` (real tesseral order) for ``L > 0``.
+        Explicit V5 source realizations return ``[atom, packed_component]``;
+        compiler descriptor component slices retain every selected tableau
+        and magnetic component. Supply their retained ``bindings=`` explicitly.
         ``derivatives=True`` (or ``"full"``) returns ``(values, jacobian)``; the
         Jacobian is dB/dR at fixed cell, in descriptor units per Angstrom, with
         axes ``[center, feature, displaced_atom, xyz]`` for scalar bases and
@@ -2097,6 +2110,11 @@ class Basis:
             raise ValueError("derivatives must be False, True, 'full', or 'summed'.")
         if self.source == "configured":
             self._materialize_configured()
+        if self.source == "tagged_star":
+            from .tagged_star import create
+            return create(self, atoms, bindings, derivatives)
+        if bindings is not None:
+            raise ValueError("bindings is available for explicit V5 tagged source realizations.")
         if getattr(self, "_compiler_scalar", False):
             from .shell_linear import materialize_shell_basis
             materialize_shell_basis(self)
@@ -2503,9 +2521,14 @@ class Basis:
             raise ArithmeticError("Ordered Phi physical evaluator returned invalid axes or values.")
         return real.detach().cpu().numpy()
 
-    def create_many(self, structures, *, derivatives=False):
+    def create_many(self, structures, *, derivatives=False, bindings=None):
         """Evaluate one ordered per-atom descriptor array per structure."""
-        return tuple(self.create(atoms, derivatives=derivatives) for atoms in structures)
+        structures = tuple(structures)
+        supplied = (None,) * len(structures) if bindings is None else tuple(bindings)
+        if len(supplied) != len(structures):
+            raise ValueError("bindings must contain one mapping per structure.")
+        return tuple(self.create(atoms, derivatives=derivatives, bindings=bound)
+                     for atoms, bound in zip(structures, supplied))
 
     def describe(self, index, format="text"):
         label = self.labels[int(index)]
@@ -3274,7 +3297,11 @@ class LinearModel:
             sklearn_params=_FIT_UNSET, energy_weight=_FIT_UNSET,
             force_weight=_FIT_UNSET, stress_weight=_FIT_UNSET, energy_key=_FIT_UNSET,
             force_key=_FIT_UNSET, stress_key=_FIT_UNSET, fit_E0=_FIT_UNSET,
-            config=None, regressor=None):
+            config=None, regressor=None, bindings=None):
+        if bindings is not None and not (self.basis.source == "tagged_star" or
+                self.basis.source == "configured" and any("tag_realization" in row
+                    for row in self.basis._resolved["components"])):
+            raise ValueError("fit bindings require an explicit V5 tagged source basis.")
         if regressor is not None and config is None:
             raise ValueError("A supplied regressor requires a seven-section config with solver='external'.")
         if self.basis.source == "portable_linear":
@@ -3449,9 +3476,26 @@ class LinearModel:
             old_fitted = self._fitted
             try:
                 self.reference_energies = offsets
+                if self.basis.source == "configured" and "tag_realization" in self.basis._resolved["components"][0]:
+                    self.basis._materialize_configured()
                 if request["objective"] == "physical_mse":
                     from .linear_fitting import fit_physical_linear_model
-                    fit_physical_linear_model(self, frames, request, regressor=regressor)
+                    fit_request = request
+                    if self.basis.source == "tagged_star":
+                        bindings = None if bindings is None else tuple(bindings)
+                        fit_request = {**request, "_bindings_by_structure": bindings}
+                    fit_physical_linear_model(self, frames, fit_request, regressor=regressor)
+                elif self.basis.source == "tagged_star":
+                    from .tagged_star import fit
+                    if (regressor is not None or request["fit_E0"] or request["sklearn_params"]
+                            or request["cross_validation"] or request["weight_keys"]
+                            or request["coefficient_penalty"] != "raw" or request["normalization_weights"]):
+                        raise ValueError("V5 scalar fitting currently supports direct ridge, fixed reference energies and fixed target weights.")
+                    bindings = None if bindings is None else tuple(bindings)
+                    fit(self, frames, bindings, request["regularization"], request["method"],
+                        (request["energy_weight"], request["force_weight"], request["stress_weight"]),
+                        (request["energy_key"], request["force_key"], request["stress_key"]),
+                        objective=request["objective"])
                 else:
                     self.fit(
                         frames, regularization=request["regularization"],
@@ -3464,6 +3508,7 @@ class LinearModel:
                         force_key=request["force_key"],
                         stress_key=request["stress_key"],
                         fit_E0=request["fit_E0"],
+                        bindings=bindings,
                     )
                 checks = request["validation_checks"]
                 report = {"checks": list(checks), "results": {}}
@@ -3473,7 +3518,9 @@ class LinearModel:
                     validation_neighbors = validation_runtime.get("neighbors", "auto")
                     first = frames[0].copy()
                     calculator = self.ase_calculator(
-                        evaluator=validation_evaluator, neighbors=validation_neighbors)
+                        evaluator=validation_evaluator, neighbors=validation_neighbors,
+                        **({"bindings": None if bindings is None else bindings[0]}
+                           if self.basis.source == "tagged_star" else {}))
                     first.calc = calculator
                     if "force_fd" in checks:
                         force = float(first.get_forces()[0, 0])
@@ -3493,7 +3540,8 @@ class LinearModel:
                                                           "absolute_error": error}
                     if "round_trip" in checks:
                         suffix = {"combined_scalar": ".ye3t", "density": ".pt",
-                                  "tagged_cauchy_image": ".ye3t.json", "shell_density": ".ye3t.json"}.get(self.basis.source)
+                                  "tagged_cauchy_image": ".ye3t.json", "shell_density": ".ye3t.json",
+                                  "tagged_star": ".ye3t.json"}.get(self.basis.source)
                         if getattr(self.basis, "_compiler_scalar", False):
                             suffix = ".ye3t.json"
                         if suffix is None:
@@ -3503,7 +3551,9 @@ class LinearModel:
                             restored = LinearModel.read(saved)
                             replay = first.copy()
                             replay.calc = restored.ase_calculator(
-                                evaluator=validation_evaluator, neighbors=validation_neighbors)
+                                evaluator=validation_evaluator, neighbors=validation_neighbors,
+                                **({"bindings": None if bindings is None else bindings[0]}
+                                   if self.basis.source == "tagged_star" else {}))
                             if (abs(replay.get_potential_energy() - first.get_potential_energy()) > 1e-8 or
                                     not np.allclose(replay.get_forces(), first.get_forces(),
                                                     rtol=0, atol=1e-7) or
@@ -3512,7 +3562,7 @@ class LinearModel:
                                                     rtol=0, atol=1e-8)):
                                 raise ValueError("Configured round_trip validation failed.")
                         report["results"]["round_trip"] = {"passed": True}
-                if self.basis.source == "combined_scalar" or getattr(self.basis, "_compiler_scalar", False):
+                if self.basis.source in {"combined_scalar", "tagged_star"} or getattr(self.basis, "_compiler_scalar", False):
                     self._fitted["fit_metadata"]["configured_validation"] = report
                     self._fitted["fit_metadata"]["resolved_fit_config"] = request["resolved_fit_config"]
                     self._fitted["fit_metadata"]["resolved_fit_config_sha256"] = request["resolved_fit_config_sha256"]
@@ -3537,6 +3587,15 @@ class LinearModel:
         fit_E0 = None if fit_E0 is _FIT_UNSET else fit_E0
         if self.basis.source == "configured":
             self.basis._materialize_configured()
+        if self.basis.source == "tagged_star":
+            from .tagged_star import fit
+            if fit_E0 or sklearn_params:
+                raise ValueError("V5 fitting uses supplied reference energies and direct ridge regularization.")
+            return fit(self, structures, bindings, regularization, fit_method,
+                       (energy_weight, force_weight, stress_weight),
+                       (energy_key, force_key, stress_key))
+        if bindings is not None:
+            raise ValueError("fit bindings require a V5 tagged source basis.")
         if self.basis.source == "tagged_carriers" or (
                 self.basis.source == "density" and
                 getattr(self.basis, "_density_full_m", False)):
@@ -3992,8 +4051,17 @@ class LinearModel:
         self._fitted = fitted
         return self
 
-    def predict(self, atoms, *, uncertainty=False):
+    def predict(self, atoms, *, uncertainty=False, bindings=None):
         """Predict real-tesseral per-atom multiplets with shared coefficients."""
+        if self.basis.source == "tagged_star":
+            from .tagged_star import predict
+            if self._fitted is None:
+                raise ValueError("Fit a V5 scalar model before prediction.")
+            if uncertainty:
+                raise ValueError("V5 ridge prediction does not supply posterior uncertainty.")
+            return predict(self, atoms, bindings)
+        if bindings is not None:
+            raise ValueError("predict bindings require a V5 tagged source basis.")
         if self._fitted is None or self.basis.source != "tagged_carriers" and not (
                 self.basis.source == "density" and
                 getattr(self.basis, "_density_full_m", False)):
@@ -4040,6 +4108,14 @@ class LinearModel:
         return prediction
 
     def ase_calculator(self, *, backend=None, evaluator=None, neighbors=None, **kwargs):
+        if self.basis.source == "tagged_star":
+            from .tagged_star import calculator
+            bindings = kwargs.pop("bindings", None)
+            if kwargs or backend is not None or evaluator not in {None, "auto", self.basis.backend} or neighbors not in {None, "auto", "ase"}:
+                raise ValueError("V5 calculator uses its compiled evaluator, ASE neighbors and explicit bindings.")
+            if self._fitted is None:
+                raise RuntimeError("Fit a V5 model before creating a calculator.")
+            return calculator(self, bindings)
         if getattr(self.basis, "_compiler_scalar", False):
             from .shell_linear import shell_calculator
             if self._fitted is None:
@@ -4451,6 +4527,20 @@ class LinearModel:
             raise ValueError("Density fitted E0 metadata disagrees with the reference energies.")
 
     def write(self, path):
+        if self.basis.source == "tagged_star":
+            if self._fitted is None:
+                raise RuntimeError("Fit a V5 model before writing it.")
+            target = Path(path)
+            if not target.suffix:
+                target = target.with_suffix(".ye3t.json")
+            if not target.name.endswith(".ye3t.json"):
+                raise ValueError("V5 tagged models use a .ye3t.json path.")
+            payload = {"schema": "ye3t_methods_tagged_star_model_v5",
+                       "construction": self.basis._construction,
+                       "compiled": self.basis._tagged_star_compiled,
+                       "fitted": self._fitted, "reference_energies": self.reference_energies}
+            target.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+            return target
         if getattr(self.basis, "_compiler_scalar", False):
             if self._fitted is None:
                 raise RuntimeError("Fit a shell model before writing it.")
@@ -4621,6 +4711,9 @@ class LinearModel:
                     raise ValueError("JSON model artifact size changed while reading.")
             payload = json.loads(payload_bytes, object_pairs_hook=_unique_json_object)
             del payload_bytes
+            if payload.get("schema") == "ye3t_methods_tagged_star_model_v5":
+                from .tagged_star import read_model
+                return read_model(payload)
             if payload.get("schema") in {"ye3t_methods_shell_linear_v1", "ye3t_methods_compiler_scalar_linear_v1",
                                          "ye3t_methods_shell_linear_v2", "ye3t_methods_compiler_scalar_linear_v2"}:
                 from .shell_linear import read_shell_model
@@ -4802,6 +4895,8 @@ class LinearModel:
         return model
 
     def export_lammps(self, path):
+        if self.basis.source == "tagged_star":
+            raise ValueError("V5 tagged sources have no qualified native LAMMPS exporter; use write() for the Methods model artifact.")
         if getattr(self.basis, "_compiler_scalar", False):
             raise ValueError("Compiled scalar moment models export with write() for ASE; this radial/source path has no validated LAMMPS exporter.")
         if self._fitted is None:
