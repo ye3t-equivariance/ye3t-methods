@@ -84,6 +84,8 @@ def _features_from_density(model, density):
             rank_nmax=model.config.lifted_density.ye3_rank_nmax,
             rank_lmax=model.config.lifted_density.ye3_rank_lmax,
             rank_lmin=model.config.lifted_density.ye3_rank_lmin,
+            coordinate_convention=getattr(model.config.lifted_density, "coordinate_convention", "legacy_orthogonal"),
+            monomial_tables=model._symmetric_power_tables,
         )
         return invariants.sum(dim=0)
     if mode == "ye3_slot_specht_power":

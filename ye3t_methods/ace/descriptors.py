@@ -2532,6 +2532,12 @@ class ACEDescriptor:
             ranks = tuple(int(v) for v in cfg.get("ranks", (1, 2)))
             properties = dict(cfg.get("properties", {}))
             basis_type = str(cfg.get("basis_type", "charge" if "charge" in properties else ("magnetic" if "magnetic_moments" in properties else "no_charge")))
+            compiler_request = cfg.get("_scalar_coordinate_compiler", cfg.get("scalar_coordinate_compiler", {}))
+            compiler_options = compiler_request.get("options", {}) if isinstance(compiler_request, Mapping) else {}
+            historical = (cfg.get("_ordinary_scalar_catalogue") is not None or
+                          (isinstance(compiler_request, Mapping) and
+                           str(compiler_request.get("mode", "")).strip().lower() == "serialized") or
+                          compiler_options.get("coordinate_contract") in {"pace_compatible_exact", "pace_frozen_exact"})
             settings = DescriptorGenerationSettings(
                 ranks=ranks,
                 basis_type=basis_type,
@@ -2546,7 +2552,9 @@ class ACEDescriptor:
                 max_labels_per_rank=cfg.get("max_labels_per_rank", None),
                 tree_type=str(cfg.get("tree_type", "balanced")),
                 parity_filter=str(cfg.get("parity_filter", "natural")),
-                aux_lmax=int(cfg.get("aux_lmax", 1)),
+                aux_lmax=int(cfg.get("aux_lmax", 0 if basis_type == "no_charge" else 1)),
+                coordinate_convention=(cfg.get("coordinate_convention") if cfg.get("coordinate_convention") is not None
+                                       else "legacy_independent" if historical else None),
             )
         properties = dict(cfg.get("properties", {}))
         basis_type = str(settings.basis_type)
@@ -2618,7 +2626,7 @@ class ACEDescriptor:
             validate_backend=bool(cfg.get("validate_backend", True)),
             device=cfg.get("device", None),
             factorized_descriptor_runtime_policy=cfg.get("factorized_descriptor_runtime_policy", None),
-            scalar_coordinate_compiler=cfg.get("_scalar_coordinate_compiler", None),
+            scalar_coordinate_compiler=cfg.get("_scalar_coordinate_compiler", cfg.get("scalar_coordinate_compiler", None)),
             physical_content_channels=cfg.get("_physical_content_channels", None),
             ordinary_scalar_catalogue=cfg.get("_ordinary_scalar_catalogue", None),
             compact_labels=cfg.get("compact_labels", None),
@@ -6921,6 +6929,7 @@ class YE3TDescriptors:
             lifted_payload = {
                 key: cfg[key]
                 for key in (
+                    "coordinate_convention",
                     "cutoff",
                     "channels",
                     "filter_kind",
@@ -6986,6 +6995,7 @@ class YE3TDescriptors:
             lifted_A_s_descriptor_inventory,
         )
 
+        lifted_payload.setdefault("coordinate_convention", "canonical_normalized_blocks_v1")
         lifted_config = LiftedDensityConfig.from_dict(lifted_payload)
         hybrid_config = HybridACELiftedDensityConfig(
             branches=tuple(cfg.get("branches", (BRANCH_LIFTED_DENSITY,))),
@@ -8403,6 +8413,7 @@ class YE3TModel:
             raise ValueError("YE3TModel.lifted_density requires a ye3t_basis descriptor.")
         if "lifted_density" in cfg:
             payload["lifted_density"] = dict(cfg.pop("lifted_density"))
+            payload["lifted_density"].setdefault("coordinate_convention", "canonical_normalized_blocks_v1")
         for key in ("branches", "dtype"):
             if key in cfg:
                 payload[key] = cfg.pop(key)

@@ -252,16 +252,33 @@ def _encode_cache_value(family, value):
         if tuple(collection.compact_labels) != tuple(labels):
             raise ValueError("Descriptor cache labels differ from the collection.")
         data = {}
+        coefficient_plans = {}
+        plan_objects = {}
         for M, M_block in library.data.items():
             ranks = {}
             for rank, rank_block in M_block.items():
                 records = {}
                 for name, source in rank_block.items():
-                    record = _safe_data(source)
+                    plan = source.get("coefficient_plan")
+                    if plan is None:
+                        record = _safe_data(source)
+                    else:
+                        identity = plan.get("coefficient_identity")
+                        if (plan.get("schema") != "ye3t_canonical_ace_factorized_coordinate_v1"
+                                or not isinstance(identity, str) or not identity):
+                            raise ValueError("Descriptor cache requires a compiler-owned frozen coefficient plan.")
+                        if identity not in coefficient_plans:
+                            coefficient_plans[identity] = _safe_data(plan)
+                            plan_objects[identity] = plan
+                        elif plan_objects[identity] is not plan and plan_objects[identity] != plan:
+                            raise ValueError("Descriptor cache coefficient identity has conflicting numerical plans.")
+                        record = _safe_data({key: item for key, item in source.items()
+                                             if key != "coefficient_plan"})
+                        record["coefficient_plan_ref"] = identity
                     for field, suffix, dtype in (("ms_combs", "m", np.int64),
                                                  ("coeffs", "c", np.float64)):
                         raw = source.get(field)
-                        if not isinstance(raw, list):
+                        if not isinstance(raw, list) or (plan is not None and not raw):
                             continue
                         decode = None
                         try:
@@ -290,6 +307,8 @@ def _encode_cache_value(family, value):
             "data": data,
             "metadata": _safe_data(library.metadata),
         }
+        if coefficient_plans:
+            library_record["coefficient_plans"] = coefficient_plans
     payload = {
         "cache_schema": DESCRIPTOR_BUILD_CACHE_SCHEMA,
         "family": str(family),
@@ -334,6 +353,15 @@ def _decode_cache_value(family, key, payload, cache_dir=None):
         raise ValueError("Descriptor cache numeric root is missing.")
     arrays = _load_numeric_arrays(cache_dir, payload)
     references = set()
+    coefficient_plans = {identity: _restore_data(item, arrays, references)
+                         for identity, item in record.get("coefficient_plans", {}).items()}
+    for identity, item in coefficient_plans.items():
+        if (not isinstance(item, dict) or item.get("coefficient_identity") != identity
+                or item.get("schema") != "ye3t_canonical_ace_factorized_coordinate_v1"):
+            raise ValueError("Descriptor cache frozen coefficient registry is invalid.")
+        from ye3t.couplings.canonical_ace import _accept_factorized_coordinate
+        coefficient_plans[identity] = _accept_factorized_coordinate(item)
+    used_plans = set()
     data = {
         int(M): {
             int(rank): {
@@ -345,6 +373,17 @@ def _decode_cache_value(family, key, payload, cache_dir=None):
         for M, M_block in record["data"].items()
     }
     metadata = _restore_data(record["metadata"], arrays, references)
+    for m_block in data.values():
+        for rank_block in m_block.values():
+            for item in rank_block.values():
+                if "coefficient_plan_ref" in item:
+                    identity = item.pop("coefficient_plan_ref")
+                    if not isinstance(identity, str) or identity not in coefficient_plans or "coefficient_plan" in item:
+                        raise ValueError("Descriptor cache has an unbound frozen coefficient plan.")
+                    item["coefficient_plan"] = coefficient_plans[identity]
+                    used_plans.add(identity)
+    if used_plans != set(coefficient_plans):
+        raise ValueError("Descriptor cache has unused frozen coefficient plans.")
     if references != set(arrays):
         raise ValueError("Descriptor cache numeric arrays are unbound or unused.")
     library = GeneralizedCouplingLibrary(
@@ -701,6 +740,9 @@ def descriptor_artifact_cache_key(
     scalar_coordinate_compiler=None,
     physical_content_channels=None,
 ):
+    frozen = (getattr(settings, "coordinate_convention", "legacy_independent") == "canonical_normalized_blocks_v1"
+              and isinstance(scalar_coordinate_compiler, dict)
+              and scalar_coordinate_compiler.get("options", {}).get("materialize_rows") is False)
     return DescriptorArtifactCacheKey(
         settings=settings_cache_key(settings),
         compact_labels=compact_label_cache_key(compact_labels),
@@ -712,7 +754,8 @@ def descriptor_artifact_cache_key(
         scalar_coordinate_compiler=(
             "scalar_coordinate_compiler_v1:missing_only:python"
             if scalar_coordinate_compiler is None
-            else ("ace_coordinate_compiler_v1:" if int(settings.L_R) != 0
+            else ("canonical_factorized_coordinate_compiler_v1:" if frozen
+                  else "ace_coordinate_compiler_v1:" if int(settings.L_R) != 0
                   else "scalar_coordinate_compiler_v1:")
             + json.dumps(
                 scalar_coordinate_compiler,

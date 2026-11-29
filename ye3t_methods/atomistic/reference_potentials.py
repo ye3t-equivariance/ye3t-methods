@@ -329,19 +329,23 @@ def evaluate_zbl_reference(structures, config):
     https://docs.lammps.org/pair_zbl.html and pair_gromacs.html; no external
     implementation was copied or translated.
     """
-    from ase.neighborlist import neighbor_list
-
     structures = list(structures)
     if not structures:
         raise ValueError("Reference evaluation requires structures.")
     metadata = _portable_zbl_metadata(config)
     species = tuple(sorted(config["atomic_numbers"]))
-    normalized = lammps_zbl_reference_config({**config, "engine": "lammps_executable"}, species)
-    pairs = _zbl_pair_cutoffs(normalized, species)
-    maximum_outer = max(value[1] for value in pairs.values())
+    pairs = _zbl_pair_cutoffs(metadata, species)
     if config.get("engine", "numpy") != "numpy":
         raise ValueError("Portable ZBL requires engine='numpy'.")
-    numbers = normalized["atomic_numbers"]
+    return _evaluate_prepared_zbl_reference(structures, metadata, pairs)
+
+
+def _evaluate_prepared_zbl_reference(structures, metadata, pairs):
+    """Evaluate geometry with the accepted ZBL convention and pair switches."""
+    from ase.neighborlist import neighbor_list
+
+    maximum_outer = max(value[1] for value in pairs.values())
+    numbers = metadata["atomic_numbers"]
     screening_weights = np.array([0.18175, 0.50986, 0.28022, 0.02817])
     screening_rates = np.array([3.19980, 0.94229, 0.40290, 0.20162])
     energies, forces, atomic_energies, virials = [], [], [], []
@@ -396,10 +400,10 @@ def evaluate_zbl_reference(structures, config):
         forces.append(force)
         atomic_energies.append(atomic)
         virials.append(virial)
-    metadata["structure_count"] = len(structures)
     return {"reference_energies": np.asarray(energies), "reference_forces": tuple(forces),
             "reference_atomic_energies": tuple(atomic_energies),
-            "reference_virials": np.asarray(virials), "metadata": metadata}
+            "reference_virials": np.asarray(virials),
+            "metadata": {**metadata, "structure_count": len(structures)}}
 
 
 class YE3TZBLCalculator(Calculator):
@@ -410,6 +414,8 @@ class YE3TZBLCalculator(Calculator):
     def __init__(self, config, **kwargs):
         super().__init__(**kwargs)
         self.reference_config = _portable_zbl_metadata(config)
+        self._reference_pairs = _zbl_pair_cutoffs(
+            self.reference_config, tuple(sorted(self.reference_config["atomic_numbers"])))
 
     @classmethod
     def from_model_manifest(cls, path, **kwargs):
@@ -429,7 +435,8 @@ class YE3TZBLCalculator(Calculator):
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         super().calculate(atoms, properties, system_changes)
-        record = evaluate_zbl_reference((self.atoms,), self.reference_config)
+        record = _evaluate_prepared_zbl_reference(
+            (self.atoms,), self.reference_config, self._reference_pairs)
         energy = float(record["reference_energies"][0])
         self.results = {
             "energy": energy,

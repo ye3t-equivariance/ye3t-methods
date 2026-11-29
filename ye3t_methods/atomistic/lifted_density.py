@@ -1496,7 +1496,7 @@ def ye3_power_equivariant_sector_metadata(channels, *, max_power=4, target_L_R_v
     max_power = int(max_power)
     if max_power < 2:
         raise ValueError("ye3 power sectors require max_power >= 2.")
-    requested = None if target_L_R_values is None else tuple(int(value) for value in target_L_R_values)
+    requested = None if target_L_R_values is None else tuple(dict.fromkeys(int(value) for value in target_L_R_values))
     if requested is not None and any(value < 0 for value in requested):
         raise ValueError("target_L_R_values must be nonnegative.")
     sectors = []
@@ -1918,7 +1918,10 @@ def lifted_A_s_descriptor_inventory(config=None, **kwargs):
                 )
     elif mode == "ye3_power":
         for sector_index, sector in enumerate(
-            ye3_power_sector_metadata(lifted.channels, max_power=lifted.ye3_max_power)
+            ye3_power_sector_metadata(lifted.channels, max_power=lifted.ye3_max_power,
+                slot_sectors=lifted.ye3_slot_sectors, include_rank1=lifted.ye3_include_rank1,
+                rank_nmax=lifted.ye3_rank_nmax, rank_lmax=lifted.ye3_rank_lmax,
+                rank_lmin=lifted.ye3_rank_lmin)
         ):
             records.append(
                 ASDescriptorInventoryRecord(
@@ -2358,19 +2361,21 @@ def _flatten_scalar_power_output(value):
     raise ValueError("Scalar symmetric-power output must have shape [n_atoms] or [n_atoms, multiplicity].")
 
 
-def _as_equivariant_power_output(value, atom_count, target_L_R):
-    """Return symmetric-power output as ``[n_atoms, multiplicity, 2*L_R+1]``."""
+def _as_equivariant_power_output(value, atom_count, target_L_R, multiplicity):
+    """Return complete scalar/copy/M axes without inferring an empty dimension."""
 
-    target_L_R = int(target_L_R)
+    atom_count, target_L_R, multiplicity = int(atom_count), int(target_L_R), int(multiplicity)
     out_dim = 2 * target_L_R + 1
     if target_L_R == 0:
         flat = _flatten_scalar_power_output(value)
-        return flat.reshape(int(atom_count), -1, 1)
-    if value.ndim == 2:
-        return value.reshape(int(atom_count), 1, out_dim)
-    if value.ndim == 3:
-        return value.reshape(int(atom_count), -1, out_dim)
-    raise ValueError("Equivariant symmetric-power output must carry a final magnetic/component axis.")
+        if tuple(flat.shape) != (atom_count, multiplicity):
+            raise ValueError("Scalar symmetric-power output differs from its complete copy width")
+        return flat.reshape(atom_count, multiplicity, 1)
+    if value.ndim == 2 and multiplicity == 1 and tuple(value.shape) == (atom_count, out_dim):
+        return value.reshape(atom_count, multiplicity, out_dim)
+    if value.ndim == 3 and tuple(value.shape) == (atom_count, multiplicity, out_dim):
+        return value
+    raise ValueError("Equivariant symmetric-power output must carry complete copy and magnetic/component axes")
 
 
 class _LiftedDensityEdgeValuesWithAnalyticDx(torch.autograd.Function):
@@ -2417,6 +2422,61 @@ def _edge_values_with_analytic_dx(disp, values, edge_dx):
     return _LiftedDensityEdgeValuesWithAnalyticDx.apply(disp, values, edge_dx)
 
 
+@torch.inference_mode(False)
+def _prepare_scalar_power_programs(sectors, coordinate_convention, supplied_plans=None):
+    """Bind each selected angular scalar program once, independently of geometry."""
+    from ye3t import couplings
+    from ye3t.runtime.symmetric_power import symmetric_power_monomial_table
+
+    requests = {}
+    for sector in sectors:
+        key = (int(sector["power"]), int(sector["l"]))
+        if key[0] >= 2:
+            multiplicity = int(sector["multiplicity"])
+            if key in requests and requests[key] != multiplicity:
+                raise ValueError("Scalar power sectors disagree on angular multiplicity")
+            requests[key] = multiplicity
+    if supplied_plans is not None:
+        if coordinate_convention != "canonical_normalized_blocks_v1":
+            raise ValueError("Stored scalar power plans require canonical coordinates")
+        supplied = {}
+        for row in supplied_plans:
+            key = (int(row["power"]), int(row["input_L"]))
+            if key in supplied or int(row["output_L"]) != 0:
+                raise ValueError("Duplicate or nonscalar stored symmetric power plan")
+            plan_payload = row["plan"]
+            if (not isinstance(plan_payload, dict)
+                    or not isinstance(plan_payload.get("convention_hash"), str)
+                    or not plan_payload["convention_hash"].strip()):
+                raise ValueError("Stored canonical symmetric power plan requires a nonempty convention_hash")
+            supplied[key] = couplings.SymmetricPowerProductPlan.from_dict(plan_payload)
+        if set(supplied) != set(requests):
+            raise ValueError("Stored symmetric power plans must cover exactly the selected scalar sectors")
+    else:
+        supplied = None
+    plans, tables = {}, {}
+    for (power, ell), multiplicity in requests.items():
+        plan = None
+        if coordinate_convention == "canonical_normalized_blocks_v1":
+            if supplied is not None:
+                plan = supplied[(power, ell)]
+            else:
+                entries = [{"descriptor_index": copy, "power": power,
+                    "input_L": ell, "output_L": 0, "multiplicity_index": copy,
+                    "component_index": 0, "channel_indices": tuple(range(2 * ell + 1))}
+                    for copy in range(multiplicity)]
+                plan = couplings.symmetric_power_product_plan(entries,
+                    descriptor_count=multiplicity, channel_count=2 * ell + 1,
+                    coordinate_convention=coordinate_convention, basis_convention="real_tesseral")
+            if int(plan.descriptor_count) != multiplicity:
+                raise ValueError("Stored scalar power plan has an incompatible complete copy count")
+            plans[(power, ell)] = plan
+        tables[(power, ell)] = symmetric_power_monomial_table(power, ell, 0,
+            device="cpu", dtype=torch.float64, coordinate_convention=coordinate_convention,
+            product_plan=plan)
+    return plans, tables
+
+
 def ye3_power_invariants(
     density,
     channels,
@@ -2428,6 +2488,8 @@ def ye3_power_invariants(
     rank_nmax=None,
     rank_lmax=None,
     rank_lmin=None,
+    coordinate_convention="canonical_normalized_blocks_v1",
+    monomial_tables=None,
 ):
     """Return higher-order scalar Young-slot/E3 power invariants.
 
@@ -2438,6 +2500,8 @@ def ye3_power_invariants(
     over slots to obtain a slot-invariant scalar.
     """
 
+    if coordinate_convention not in {"canonical_normalized_blocks_v1", "legacy_orthogonal"}:
+        raise ValueError("Unknown scalar symmetric-power coordinate convention")
     density = torch.as_tensor(density)
     if density.ndim != 3:
         raise ValueError("density must have shape [n_atoms, n_slots, n_channels].")
@@ -2461,6 +2525,13 @@ def ye3_power_invariants(
         indices = torch.tensor(block["indices"], dtype=torch.long, device=density.device)
         power = int(sector["power"])
         l_value = int(sector["l"])
+        table = None
+        if power >= 2 and monomial_tables is not None:
+            if (power, l_value) not in monomial_tables:
+                raise ValueError("Owned scalar symmetric-power table is missing a selected sector")
+            table = monomial_tables[(power, l_value)]
+            if int(table.multiplicity) != int(sector["multiplicity"]):
+                raise ValueError("Owned scalar symmetric-power table must contain the complete scalar copy width")
         if power == 1:
             if sector["slot_sector"] != "trivial" or l_value != 0:
                 raise ValueError("Rank-1 ye3_power scalar sectors must be slot-trivial l=0 sectors.")
@@ -2473,6 +2544,8 @@ def ye3_power_invariants(
                 l_value,
                 0,
                 optimization_policy=optimization_policy,
+                coordinate_convention=coordinate_convention,
+                monomial_table=table,
             )
             features.append(_flatten_scalar_power_output(value))
         else:
@@ -2484,8 +2557,10 @@ def ye3_power_invariants(
                 l_value,
                 0,
                 optimization_policy=optimization_policy,
+                coordinate_convention=coordinate_convention,
+                monomial_table=table,
             )
-            value = _flatten_scalar_power_output(value).reshape(int(density.shape[0]), int(density.shape[1]), -1)
+            value = _flatten_scalar_power_output(value).reshape(int(density.shape[0]), int(density.shape[1]), int(sector["multiplicity"]))
             features.append(value.sum(dim=1))
     return torch.cat(features, dim=1), blocks, sectors
 
@@ -3374,6 +3449,8 @@ def ye3_power_equivariants(
     max_power=4,
     target_L_R_values=None,
     optimization_policy="auto",
+    coordinate_convention="canonical_normalized_blocks_v1",
+    monomial_tables=None,
 ):
     """Return Young-slot/E3 symmetric-power feature blocks grouped by ``target_L_R``.
 
@@ -3386,8 +3463,17 @@ def ye3_power_equivariants(
     residual is evaluated per slot and then summed over the slot axis, producing
     a slot-invariant but rotation-equivariant feature block.  These features are
     not scalar energy contributions unless ``target_L_R == 0``.
+
+    Each sector's inversion parity is ``(-1)**(power*l_in)``; a dictionary
+    group with one rotation L can contain both inversion parities. Canonical
+    coefficients use the Core real-form phase once. Explicit
+    ``legacy_orthogonal`` retains the historical executed frame and its zeros.
+    Supplied tables are keyed by ``(power, l_in, target_L_R)`` and must contain
+    every angular copy and magnetic component of each selected sector.
     """
 
+    if coordinate_convention not in {"canonical_normalized_blocks_v1", "legacy_orthogonal"}:
+        raise ValueError("Unknown equivariant symmetric-power coordinate convention")
     density = torch.as_tensor(density)
     if density.ndim != 3:
         raise ValueError("density must have shape [n_atoms, n_slots, n_channels].")
@@ -3409,6 +3495,15 @@ def ye3_power_equivariants(
         power = int(sector["power"])
         l_in = int(sector["l_in"])
         target_L_R = int(sector["target_L_R"])
+        multiplicity = int(sector["multiplicity"])
+        table = None
+        if monomial_tables is not None:
+            key = (power, l_in, target_L_R)
+            if key not in monomial_tables:
+                raise ValueError("Owned equivariant symmetric-power table is missing a selected sector")
+            table = monomial_tables[key]
+            if int(table.multiplicity) != multiplicity:
+                raise ValueError("Owned equivariant symmetric-power table must contain the complete copy width")
         if sector["slot_sector"] == "trivial":
             block_values = _site_real_block_to_ye3t_tesseral(mu.index_select(1, indices), l_in)
             value = symmetric_power_real_tesseral(
@@ -3417,8 +3512,10 @@ def ye3_power_equivariants(
                 l_in,
                 target_L_R,
                 optimization_policy=optimization_policy,
+                coordinate_convention=coordinate_convention,
+                monomial_table=table,
             )
-            feature = _as_equivariant_power_output(value, atom_count, target_L_R)
+            feature = _as_equivariant_power_output(value, atom_count, target_L_R, multiplicity)
         else:
             eta_block = _site_real_block_to_ye3t_tesseral(eta.index_select(2, indices), l_in)
             flat_eta = eta_block.reshape(-1, 2 * l_in + 1)
@@ -3428,12 +3525,15 @@ def ye3_power_equivariants(
                 l_in,
                 target_L_R,
                 optimization_policy=optimization_policy,
+                coordinate_convention=coordinate_convention,
+                monomial_table=table,
             )
             feature = _as_equivariant_power_output(
                 value,
                 atom_count * int(density.shape[1]),
                 target_L_R,
-            ).reshape(atom_count, int(density.shape[1]), -1, 2 * target_L_R + 1).sum(dim=1)
+                multiplicity,
+            ).reshape(atom_count, int(density.shape[1]), multiplicity, 2 * target_L_R + 1).sum(dim=1)
         features_by_L_R.setdefault(target_L_R, []).append(feature)
     return {
         target_L_R: torch.cat(parts, dim=1)
@@ -3721,7 +3821,7 @@ class LiftedDensityChannel:
         )
 
 
-@recordclass(('cutoff', 'channels', 'possible_types', 'filter_kind', 'num_filters', 'filter_centers', 'filter_width', 'radial_lambda', 'pair_cutoffs', 'pair_radial_lambdas', 'pair_filter_specs', 'pair_filter_execution_policy', 'readout_mode', 'slot_group', 'young_subgroup_blocks', 'density_normalization', 'density_normalization_nugget', 'feature_normalization', 'hidden_layers', 'ye3_max_power', 'ye3_optimization_policy', 'ye3_slot_sectors', 'ye3_slot_specht_partitions', 'ye3_slot_specht_coupling', 'ye3_include_rank1', 'ye3_rank_nmax', 'ye3_rank_lmax', 'ye3_rank_lmin', 'periodic_image_mode', 'enforce_unique_periodic_images', 'periodic_image_margin', 'source_backend', 'native_source_min_edges'), frozen = True)
+@recordclass(('cutoff', 'channels', 'possible_types', 'filter_kind', 'num_filters', 'filter_centers', 'filter_width', 'radial_lambda', 'pair_cutoffs', 'pair_radial_lambdas', 'pair_filter_specs', 'pair_filter_execution_policy', 'readout_mode', 'slot_group', 'young_subgroup_blocks', 'density_normalization', 'density_normalization_nugget', 'feature_normalization', 'hidden_layers', 'ye3_max_power', 'ye3_optimization_policy', 'ye3_slot_sectors', 'ye3_slot_specht_partitions', 'ye3_slot_specht_coupling', 'ye3_include_rank1', 'ye3_rank_nmax', 'ye3_rank_lmax', 'ye3_rank_lmin', 'periodic_image_mode', 'enforce_unique_periodic_images', 'periodic_image_margin', 'source_backend', 'native_source_min_edges', 'coordinate_convention'), frozen = True)
 class LiftedDensityConfig:
     """Configuration for the ``A_s`` filtered density branch."""
 
@@ -3758,8 +3858,19 @@ class LiftedDensityConfig:
     periodic_image_margin = 1.0e-8
     source_backend = "auto"
     native_source_min_edges = 0
+    coordinate_convention = None
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if "coordinate_convention" not in state:
+            object.__setattr__(self, "coordinate_convention", "legacy_orthogonal")
 
     def __post_init__(self):
+        convention = ("canonical_normalized_blocks_v1" if self.coordinate_convention is None
+                      else self.coordinate_convention)
+        if convention not in {"canonical_normalized_blocks_v1", "legacy_orthogonal"}:
+            raise ValueError("Unknown scalar symmetric-power coordinate convention")
+        object.__setattr__(self, "coordinate_convention", convention)
         channels = tuple(
             ch if isinstance(ch, LiftedDensityChannel) else LiftedDensityChannel.from_dict(ch)
             for ch in self.channels
@@ -4046,6 +4157,7 @@ class LiftedDensityConfig:
 
     def to_dict(self):
         return {
+            "coordinate_convention": getattr(self, "coordinate_convention", "legacy_orthogonal"),
             "cutoff": self.cutoff,
             "channels": [ch.to_dict() for ch in self.channels],
             "possible_types": list(self.possible_types),
@@ -4104,6 +4216,7 @@ class LiftedDensityConfig:
             return LiftedDensityChannel.from_dict(item)
 
         return cls(
+            coordinate_convention=payload.get("coordinate_convention", "legacy_orthogonal"),
             cutoff=float(payload.get("cutoff", 4.0)),
             channels=tuple(
                 _channel_from_config(item)
@@ -4220,7 +4333,7 @@ class HybridACELiftedDensityEnergyModel(torch.nn.Module):
     with an exact linear ACE bundle.
     """
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, _symmetric_power_plans=None):
         super().__init__()
         self.config = config if isinstance(config, HybridACELiftedDensityConfig) else HybridACELiftedDensityConfig()
         lifted = self.config.lifted_density
@@ -4247,6 +4360,14 @@ class HybridACELiftedDensityEnergyModel(torch.nn.Module):
             rank_lmax=lifted.ye3_rank_lmax,
             rank_lmin=lifted.ye3_rank_lmin,
         )
+        self._symmetric_power_plans = {}
+        self._symmetric_power_tables = None
+        if lifted.readout_mode == "ye3_power":
+            self._symmetric_power_plans, self._symmetric_power_tables = _prepare_scalar_power_programs(
+                self.ye3_power_sectors, getattr(lifted, "coordinate_convention", "legacy_orthogonal"),
+                _symmetric_power_plans)
+        elif _symmetric_power_plans is not None:
+            raise ValueError("Stored scalar power plans require readout_mode='ye3_power'")
         power_feature_count = sum(int(sector["multiplicity"]) for sector in self.ye3_power_sectors)
         self.ye3_power_weight = torch.nn.Parameter(torch.zeros(power_feature_count, dtype=dtype))
         self.ye3_power_bias = torch.nn.Parameter(torch.zeros(1, dtype=dtype))
@@ -6669,6 +6790,8 @@ class HybridACELiftedDensityEnergyModel(torch.nn.Module):
             rank_nmax=lifted.ye3_rank_nmax,
             rank_lmax=lifted.ye3_rank_lmax,
             rank_lmin=lifted.ye3_rank_lmin,
+            coordinate_convention=getattr(lifted, "coordinate_convention", "legacy_orthogonal"),
+            monomial_tables=self._symmetric_power_tables,
         )
         if invariants.shape[1] != int(self.ye3_power_weight.numel()):
             raise ValueError("ye3_power requires sector metadata matching model initialization.")
@@ -7764,9 +7887,11 @@ def save_hybrid_ace_lifted_density_ase_bundle(
         raise ValueError("A-branch lifted-density ASE bundles require ace_bundle metadata for restoration.")
     if ace_bundle is not None and ace_cutoff is None:
         raise ValueError("ace_cutoff is required when ace_bundle is supplied.")
+    canonical_scalar = (model.config.lifted_density.readout_mode == "ye3_power" and
+        getattr(model.config.lifted_density, "coordinate_convention", "legacy_orthogonal") == "canonical_normalized_blocks_v1")
     payload = {
         "format": "hybrid_ace_lifted_density_ase_bundle",
-        "version": 1,
+        "version": 2 if canonical_scalar else 1,
         "config": model.config_dict(),
         "state_dict": model.state_dict(),
         "type_map": {} if type_map is None else {str(k): int(v) for k, v in dict(type_map).items()},
@@ -7775,6 +7900,10 @@ def save_hybrid_ace_lifted_density_ase_bundle(
         "ace_type_map": None if ace_type_map is None else {str(k): int(v) for k, v in dict(ace_type_map).items()},
         "reference_energies": _normalize_reference_energies(reference_energies),
     }
+    if canonical_scalar:
+        payload["symmetric_power_plans"] = [{"power": power, "input_L": ell,
+            "output_L": 0, "plan": plan.to_dict()}
+            for (power, ell), plan in model._symmetric_power_plans.items()]
     torch.save(payload, Path(path))
     return Path(path)
 
@@ -7785,7 +7914,18 @@ def load_hybrid_ace_lifted_density_ase_bundle(path, *, map_location="cpu"):
     payload = load_saved_model(Path(path), map_location=map_location)
     if payload.get("format") != "hybrid_ace_lifted_density_ase_bundle":
         raise ValueError("Unsupported hybrid ACE/lifted-density bundle format.")
-    model = HybridACELiftedDensityEnergyModel(HybridACELiftedDensityConfig.from_dict(payload["config"]))
+    version = payload.get("version", 1)
+    if version not in {1, 2}:
+        raise ValueError("Unsupported hybrid ACE/lifted-density bundle version")
+    config = HybridACELiftedDensityConfig.from_dict(payload["config"])
+    canonical_scalar = (config.lifted_density.readout_mode == "ye3_power" and
+        getattr(config.lifted_density, "coordinate_convention", "legacy_orthogonal") == "canonical_normalized_blocks_v1")
+    if version == 2 and (not canonical_scalar or not isinstance(payload.get("symmetric_power_plans"), (list, tuple))):
+        raise ValueError("Version 2 requires canonical scalar symmetric power plans")
+    if version == 1 and canonical_scalar:
+        raise ValueError("Canonical scalar bundles require version 2 numerical plans")
+    model = HybridACELiftedDensityEnergyModel(config,
+        _symmetric_power_plans=payload.get("symmetric_power_plans") if version == 2 else None)
     model.load_state_dict(payload["state_dict"])
     model._hybrid_ace_lifted_density_bundle_metadata = {
         "ace_bundle": payload.get("ace_bundle", None),

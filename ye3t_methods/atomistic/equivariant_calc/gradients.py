@@ -1264,8 +1264,16 @@ def _factorized_schedule_to_device_cached(schedule, *, device, dtype):
     key = (str(device), str(dtype))
     entries = _FACTORIZED_SCHEDULE_DEVICE_CACHE.get(schedule)
     cached = None if entries is None else entries.get(key)
+    if cached is schedule:
+        del entries[key]
+        if not entries:
+            del _FACTORIZED_SCHEDULE_DEVICE_CACHE[schedule]
+        return schedule
     if cached is None:
-        cached = schedule.to(device=device, dtype=dtype)
+        with torch.inference_mode(False):
+            cached = schedule.to(device=device, dtype=dtype)
+        if cached is schedule:
+            return schedule
         if entries is None:
             entries = {}
             _FACTORIZED_SCHEDULE_DEVICE_CACHE[schedule] = entries
@@ -1471,8 +1479,14 @@ def _factorized_descriptor_plan_root_adjoint(evaluator, plan, atomic_base, outpu
             backend="torch",
         )
         descriptor_indices = torch.tensor(group.descriptor_indices, dtype=torch.long, device=atomic_base.device)
-        out.index_copy_(1, descriptor_indices, grouped_out)
         group_output_adjoint = output_adjoint.index_select(2, descriptor_indices)
+        if group.component_indices is not None:
+            components = torch.tensor(group.component_indices, dtype=torch.long, device=atomic_base.device)
+            grouped_out = grouped_out.index_select(1, components)
+            full_adjoint = group_output_adjoint.new_zeros((batch, n_atoms, int(schedule.component_count)))
+            full_adjoint.index_add_(2, components, group_output_adjoint)
+            group_output_adjoint = full_adjoint
+        out.index_copy_(1, descriptor_indices, grouped_out)
         block_adjoint = _factorized_schedule_block_adjoint(block_values, schedule, group_output_adjoint)
         for label_index, (block_specs, block_indices) in enumerate(zip(group.block_specs, group.block_channel_indices)):
             for block_index, _ in enumerate(zip(block_specs, block_indices)):
@@ -1480,6 +1494,9 @@ def _factorized_descriptor_plan_root_adjoint(evaluator, plan, atomic_base, outpu
                 block_out_adjoint = block_adjoint[:, :, int(label_index), int(block_index), :width]
                 if str(spec["kind"]) == "leaf":
                     x_adjoint = block_out_adjoint
+                elif spec.get("coefficient_plan") is not None:
+                    x_adjoint = symmetric_power_product_plan_batched_adjoint(
+                        block_out_adjoint.conj(), x, spec["coefficient_plan"], backend="auto").conj()
                 else:
                     x_adjoint = _complex_symmetric_power_block_reverse(
                         x,
@@ -1584,13 +1601,13 @@ def _factorized_descriptor_plan_linear_form_root_adjoint(evaluator, plan, atomic
         )
         descriptor_indices = torch.tensor(group.descriptor_indices, dtype=torch.long, device=atomic_base.device)
         group_weights = weights.index_select(1, descriptor_indices)
-        real_group = _factorized_descriptor_group_linear_form_root_adjoint_native_real(
+        real_group = None if group.component_indices is not None else _factorized_descriptor_group_linear_form_root_adjoint_native_real(
             evaluator,
             group,
             atomic_base,
             group_weights,
         )
-        if real_group is None:
+        if real_group is None and group.component_indices is None:
             real_group = _factorized_descriptor_group_linear_form_root_adjoint_real(
                 evaluator,
                 group,
@@ -1644,8 +1661,15 @@ def _factorized_descriptor_plan_linear_form_root_adjoint(evaluator, plan, atomic
             schedule,
             backend="torch",
         )
+        if group.component_indices is not None:
+            components = torch.tensor(group.component_indices, dtype=torch.long, device=atomic_base.device)
+            grouped_out = grouped_out.index_select(1, components)
         site_add = (grouped_out * group_weights.to(dtype=grouped_out.dtype)).sum(dim=1)
         group_output_adjoint = group_weights.reshape(1, n_atoms, int(group_weights.shape[1]))
+        if group.component_indices is not None:
+            full_adjoint = group_output_adjoint.new_zeros((1, n_atoms, int(schedule.component_count)))
+            full_adjoint.index_add_(2, components, group_output_adjoint)
+            group_output_adjoint = full_adjoint
         block_adjoint = _factorized_schedule_block_adjoint(block_values, schedule, group_output_adjoint)
         group_root = torch.zeros((n_atoms, int(atomic_base.shape[1])), dtype=block_adjoint.dtype, device=atomic_base.device)
         for label_index, (block_specs, block_indices) in enumerate(zip(group.block_specs, group.block_channel_indices)):
@@ -1654,6 +1678,9 @@ def _factorized_descriptor_plan_linear_form_root_adjoint(evaluator, plan, atomic
                 block_out_adjoint = block_adjoint[0, :, int(label_index), int(block_index), :width]
                 if str(spec["kind"]) == "leaf":
                     x_adjoint = block_out_adjoint
+                elif spec.get("coefficient_plan") is not None:
+                    x_adjoint = symmetric_power_product_plan_batched_adjoint(
+                        block_out_adjoint.unsqueeze(0).conj(), x, spec["coefficient_plan"], backend="auto").conj()[0]
                 else:
                     x_adjoint = _complex_symmetric_power_block_reverse(
                         x,

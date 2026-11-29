@@ -4,6 +4,14 @@ Tagged physical-image basis
 Explicit V5 source realizations
 -------------------------------
 
+New V5 catalogues default to ``basis.catalogue.angular_basis_backend`` equal to
+``normalized_cg_paths_v2``, the canonical adjacent-pair/odd-carry outer tree.
+Explicit ``normalized_cg_paths_v1`` remains available for the historical tree.
+The two versions preserve the local normalized block convention and independent
+counts. Model loading reads the actual version from embedded coefficient maps
+before resolving an omitted config selector; fitted weights stay unchanged.
+``basis.cauchy_compiler_request()`` is available before and after materialization.
+
 New workflows select ``basis.tensor_product.tag_realization`` explicitly:
 ``retained`` evaluates the supplied ordered tuple of distinct atom/image
 occurrences; ``pooled_distinct`` sums injective tag assignments;

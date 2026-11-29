@@ -170,7 +170,13 @@ def resolve_shell_basis(config, representation, runtime):
     _keys(runtime, {"device", "dtype", "evaluator", "neighbors", "compiled_cache_dir", "cache",
                     "construction", "resource_limits"}, "runtime")
     construction = runtime.get("construction", {})
-    _keys(construction, {"backend"}, "runtime.construction")
+    _keys(construction, {"backend", "coefficient_layout"}, "runtime.construction")
+    layout = construction.get("coefficient_layout", "auto")
+    if not isinstance(layout, str) or layout not in {"auto", "factorized", "expanded"}:
+        raise ValueError("runtime.construction.coefficient_layout must be auto, factorized, or expanded.")
+    if layout != "auto":
+        raise ValueError("Shell density coefficient_layout overrides are not integrated; use coefficient_layout='auto'.")
+    construction = {key: value for key, value in construction.items() if key != "coefficient_layout"}
     backend = construction.get("backend", "auto")
     if not isinstance(backend, str) or backend not in CONSTRUCTION_BACKENDS:
         raise ValueError("runtime.construction.backend must be auto, cpp, or python.")

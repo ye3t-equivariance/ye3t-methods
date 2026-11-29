@@ -293,7 +293,9 @@ class LinearACEScalarCalculator(Calculator):
             if factorized_descriptor_runtime_policy is None
             else str(factorized_descriptor_runtime_policy)
         )
-        if (bundle.fit_metadata or {}).get("ye3t_methods_public_label_convention"):
+        if ((bundle.fit_metadata or {}).get("ye3t_methods_public_label_convention") and
+                not all(getattr(spec, "coefficient_plan", None) is not None
+                        for spec in bundle.descriptor_specs)):
             # These coordinates were fitted using the configured compiler
             # tables. Earlier bundles omitted this runtime policy; their
             # saved coefficients still belong to those same tables.
@@ -1273,6 +1275,15 @@ def _descriptor_cache_signature(descriptors):
             "ms_combinations": [[int(value) for value in row] for row in desc.ms_combinations],
             "coeffs": [[float(complex(value).real), float(complex(value).imag)] for value in desc.coeffs],
         })
+        plan = getattr(desc, "coefficient_plan", None)
+        if plan is not None:
+            if (plan.get("schema") != "ye3t_canonical_ace_factorized_coordinate_v1"
+                    or not isinstance(plan.get("coefficient_identity"), str)
+                    or not plan["coefficient_identity"]):
+                raise ValueError("Linear geometry cache requires a compiler-owned frozen coefficient plan.")
+            signature[-1]["coefficient_plan"] = {
+                name: plan[name] for name in ("schema", "coordinate_convention", "local_copy_convention",
+                                              "magnetic_convention", "coefficient_identity")}
     return signature
 
 
@@ -4186,7 +4197,8 @@ def _validate_bundle_ordinary_scalar_catalogue(bundle):
                 "Fitted ordinary scalar catalogue descriptor order does not match."
             )
         variant_index_by_feature[feature_id] = expected_variant + 1
-        if not spec.ms_combinations or len(spec.ms_combinations) != len(spec.coeffs):
+        if ((not spec.ms_combinations and getattr(spec, "coefficient_plan", None) is None)
+                or len(spec.ms_combinations) != len(spec.coeffs)):
             raise ValueError(
                 "Fitted ordinary scalar catalogue contains empty or mismatched "
                 "coupling rows."
@@ -4368,8 +4380,26 @@ def _bundle_to_yace_functions(
         raise ValueError(
             "strict PACE export requires a finite nonnegative imaginary_tolerance"
         )
-    by_mu0 = {}
+    by_mu0, lowered = {}, {}
     for coeff, spec in zip(bundle.weight, bundle.descriptor_specs):
+        ms_combinations, coupling_coeffs = spec.ms_combinations, spec.coeffs
+        coefficient_plan = getattr(spec, "coefficient_plan", None)
+        if coefficient_plan is not None:
+            from ye3t.couplings import compile_ace_coordinate
+            from ye3t_methods.atomistic.equivariant_calc.ace_eval_v2 import _coupled_real_phase
+            if ms_combinations or coupling_coeffs:
+                raise ValueError("Canonical export requires either supplied maps or explicit coefficient rows.")
+            for block in coefficient_plan["blocks"]:
+                first, *others = block["factor_indices"]
+                if any(spec.channels[index] != spec.channels[first] for index in others):
+                    raise ValueError("A symmetric block must bind the same complete channel before YACE export.")
+            owner = id(coefficient_plan)
+            if owner not in lowered:
+                lowered[owner] = compile_ace_coordinate(spec.label, coefficient_plan=coefficient_plan)["coefficient_table"]
+            ms_combinations, values = lowered[owner].component_terms(int(spec.M_R)+int(spec.L_R))
+            phase = _coupled_real_phase(spec.label, L_R=spec.L_R, M_R=spec.M_R)
+            ms_combinations = tuple(tuple(int(m) for m in row) for row in ms_combinations)
+            coupling_coeffs = tuple(phase*complex(value) for value in values)
         if not spec.channels:
             if strict_pace:
                 raise ValueError(
@@ -4395,15 +4425,15 @@ def _bundle_to_yace_functions(
                     raise ValueError(
                         "strict PACE export does not support auxiliary angular channels"
                     )
-            if len(spec.ms_combinations) != len(spec.coeffs):
+            if len(ms_combinations) != len(coupling_coeffs):
                 raise ValueError(
                     "strict PACE export requires one coupling coefficient per m row"
                 )
-            if not spec.ms_combinations:
+            if not ms_combinations:
                 raise ValueError(
                     "strict PACE export requires nonempty coupling rows"
                 )
-            if any(len(row) != int(spec.rank) for row in spec.ms_combinations):
+            if any(len(row) != int(spec.rank) for row in ms_combinations):
                 raise ValueError(
                     "strict PACE export requires each m row to match descriptor rank"
                 )
@@ -4415,9 +4445,9 @@ def _bundle_to_yace_functions(
             raise ValueError("YACE export requires finite fitted coefficients")
         mu0 = int(spec.channels[0].mu0)
         by_mu0.setdefault(mu0, [])
-        ms_flat = tuple(int(m) for row in spec.ms_combinations for m in row)
+        ms_flat = tuple(int(m) for row in ms_combinations for m in row)
         yace_coefficients = []
-        for coupling_coefficient in spec.coeffs:
+        for coupling_coefficient in coupling_coeffs:
             coupling_value = complex(coupling_coefficient)
             if not (
                 np.isfinite(coupling_value.real)
@@ -4440,7 +4470,7 @@ def _bundle_to_yace_functions(
                 mu0=mu0,
                 rank=spec.rank,
                 ndensity=1,
-                num_ms_combs=len(spec.ms_combinations),
+                num_ms_combs=len(ms_combinations),
                 mus=tuple(int(ch.mu) for ch in spec.channels),
                 ns=tuple(int(ch.n) for ch in spec.channels),
                 ls=tuple(int(ch.l) for ch in spec.channels),

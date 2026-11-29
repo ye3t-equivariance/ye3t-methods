@@ -460,7 +460,9 @@ def test_rank2_ctilde_matches_compiler_native_symmetric_power_value_and_vjp(
         tuple(term["exponents"]): complex(term["coefficient"])
         for term in plan.entries[0].component_terms
     }
-    assert terms == pytest.approx({(0, 2, 0): 1.0, (1, 0, 1): -2.0})
+    assert plan.validation_report["coordinate_convention"] == "canonical_normalized_blocks_v1"
+    assert terms == pytest.approx({(0, 2, 0): -1.0/math.sqrt(3.0),
+                                  (1, 0, 1): 2.0/math.sqrt(3.0)})
 
     atomic_base = torch.tensor(
         (
@@ -495,10 +497,9 @@ def test_rank2_ctilde_matches_compiler_native_symmetric_power_value_and_vjp(
         "symmetric_power_shared_monomial_batched_adjoint_reference",
         forbid_reference_fallback,
     )
-    # The PACE rows give (2 A_-1 A_1 - A_0^2)/sqrt(3); the compiler plan
-    # gives A_0^2 - 2 A_-1 A_1 in the same m=-1,0,1 channel ordering.
-    scale = -1.0 / math.sqrt(3.0)
-    actual = scale * symmetric_power_product_plan_contraction(
+    # The canonical plan includes the normalized scalar CG coefficients:
+    # (2 A_-1 A_1 - A_0^2)/sqrt(3), in m=-1,0,1 order.
+    actual = symmetric_power_product_plan_contraction(
         atomic_base,
         plan,
         backend="native",
@@ -510,7 +511,7 @@ def test_rank2_ctilde_matches_compiler_native_symmetric_power_value_and_vjp(
         dtype=torch.float64,
     )
     actual_roots = symmetric_power_product_plan_batched_adjoint(
-        scale * seeds,
+        seeds,
         atomic_base,
         plan,
         backend="native",
@@ -684,8 +685,7 @@ def test_fixed_octant_environment_A_descriptor_and_edge_adjoint(monkeypatch):
         forbid_reference_fallback,
     )
     plan = _rank2_l1_scalar_plan()
-    plan_scale = -1.0 / math.sqrt(3.0)
-    native_descriptor = plan_scale * symmetric_power_product_plan_contraction(
+    native_descriptor = symmetric_power_product_plan_contraction(
         atomic_base,
         plan,
         backend="native",
@@ -706,7 +706,7 @@ def test_fixed_octant_environment_A_descriptor_and_edge_adjoint(monkeypatch):
     native_hilbert_root = symmetric_power_product_plan_batched_adjoint(
         torch.full(
             (1, 1, 1),
-            plan_scale,
+            1.0,
             dtype=torch.complex128,
         ),
         atomic_base,

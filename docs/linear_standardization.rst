@@ -64,6 +64,55 @@ change backend. Exact discrete coordinate/source preparation and numerical
 coefficient evaluation have separate cache and timing boundaries. Saved
 coordinates and fitted weights retain their existing convention on reload.
 
+Canonical coefficient layouts
+----------------------------
+
+New configured ordinary PACE density bases use canonical normalized coupling
+coordinates. An optional ``runtime.construction.coefficient_layout`` accepts
+``auto`` (default), ``factorized`` or ``expanded``. It is independent of the
+constructor backend, geometric evaluator and scientific basis definition.
+
+``auto`` prefers the qualified factorized path: canonical block coefficient
+maps and their outer coupling schedule remain composed during evaluation.
+``factorized`` requires that path without first constructing global rows.
+``expanded`` requests explicit global coefficient rows for the same canonical
+coordinates. Labels, counts, phases, normalization and multiplicity copies are
+unchanged. The scalar output remains an atom-by-feature array; covariant output
+retains its complete magnetic axis. Catalogue counting constructs no coefficients.
+
+The optional override currently applies to a single ordinary PACE density
+component using the Torch evaluator. Other source adapters retain their
+qualified ``auto`` paths; an unsupported explicit override names the source
+boundary and suggests ``auto``. Use ``torch`` or ``auto`` for ``Basis.create``:
+it returns descriptor columns. For a fitted single-element scalar ordinary
+PACE density model, ``model.export_lammps(path)`` writes strict YACE and
+``model.ase_calculator(evaluator="native_cpu")`` uses the native YACE CPU library
+when installed. This supports both canonical layouts. Export lowers the stored
+block maps and outer schedule once into the rows required by YACE, including
+their phase and fitted weights; it does not reconstruct elementary couplings.
+The existing native force kernels consume those rows. Full-M, configured
+multispecies, fixed-embedding and other source export restrictions remain
+explicit. Existing saved native models retain their coefficients and parameters.
+
+``basis.resolved`` reports current build readiness and the supported evaluator
+alternative. ``basis.resolution`` preserves the frozen resolution snapshot used
+by saved-model compatibility checks; inspecting readiness does not change it.
+
+Saved models preserve the accepted numerical maps or rows and their conventions.
+Reloading binds those data without choosing a new basis or reconstructing
+coupling coefficients. Warm evaluation reuses prepared data without repeating
+whole-record hashes or coefficient scans. The selected layout is recorded with
+the descriptor data, and explicit unsupported requests fail before expansion.
+
+For canonical factorized scalar density, ``basis.create(atoms,
+derivatives="summed")`` uses the existing analytic product and source adjoints.
+It returns the positive position Jacobian with axes ``[feature, atom, xyz]``.
+Descriptor seed batches are chunked to limit their temporary storage; this
+does not truncate the catalogue. Full derivatives retain the root-resolved edge
+route. Compatible outer schedules and identical local blocks share work while
+preserving their original coefficient coordinates. Geometry-derived tensors
+are reused only within the current evaluation.
+
 Editable presets
 ----------------
 

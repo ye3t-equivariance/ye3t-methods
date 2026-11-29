@@ -117,8 +117,8 @@ def test_density_model_evaluates_the_exact_public_basis(legacy_missing_policy, b
     for fitted in (model, restored):
         atoms.calc = fitted.ase_calculator(evaluator='torch',neighbors='ase')
         np.testing.assert_allclose(atoms.get_potential_energy(), expected, atol=1e-10,rtol=1e-11)
-        with pytest.raises(ValueError, match='require their compiler tables'):
-            fitted.ase_calculator(evaluator='torch',factorized_descriptor_runtime_policy='auto')
+        atoms.calc = fitted.ase_calculator(evaluator='torch', factorized_descriptor_runtime_policy='auto')
+        np.testing.assert_allclose(atoms.get_potential_energy(), expected, atol=1e-10, rtol=1e-11)
     force = atoms.get_forces()[0,1]
     step = 1e-5
     plus, minus = atoms.copy(), atoms.copy()
@@ -128,9 +128,5 @@ def test_density_model_evaluates_the_exact_public_basis(legacy_missing_policy, b
     np.testing.assert_allclose(force, finite, atol=2e-5,rtol=2e-5)
 
     if backend == 'native_cpu':
-        expected_force = atoms.get_forces()
-        expected_stress = atoms.get_stress()
-        atoms.calc = restored.ase_calculator(evaluator='native_cpu',neighbors='ase')
-        np.testing.assert_allclose(atoms.get_potential_energy(),expected,atol=1e-9,rtol=1e-10)
-        np.testing.assert_allclose(atoms.get_forces(),expected_force,atol=1e-8,rtol=1e-8)
-        np.testing.assert_allclose(atoms.get_stress(),expected_stress,atol=1e-9,rtol=1e-8)
+        with pytest.raises(ValueError, match='no qualified native_cpu exporter'):
+            restored.ase_calculator(evaluator='native_cpu', neighbors='ase')

@@ -32,7 +32,7 @@ class DescriptorGenerationSettings:
     max_labels_per_rank = None
     tree_type = "balanced"
     parity_filter = "natural"
-    coordinate_convention = "legacy_independent"
+    coordinate_convention = None
 
     def __post_init__(self):
         if len(self.ranks) != len(self.nmax) or len(self.ranks) != len(self.lmax) or len(self.ranks) != len(self.lmin):
@@ -43,6 +43,12 @@ class DescriptorGenerationSettings:
             object.__setattr__(self, 'k_max', tuple(0 for _ in self.ranks))
         elif len(self.k_max) != len(self.ranks):
             raise ValueError("k_max must have same length as ranks")
+        if self.coordinate_convention is None:
+            ordinary = (self.basis_type == "no_charge" and int(self.k_o_max) == 0
+                        and int(self.aux_lmax) == 0 and len(self.elems) == 1
+                        and not any(int(k) for k in self.k_max))
+            object.__setattr__(self, "coordinate_convention",
+                "canonical_normalized_blocks_v1" if ordinary else "legacy_independent")
         if self.M_R_values is None:
             object.__setattr__(self, 'M_R_values', tuple(range(-self.L_R, self.L_R + 1)))
         else:
@@ -71,6 +77,11 @@ class DescriptorGenerationSettings:
     @property
     def mu_values(self):
         return tuple(range(len(self.elems)))
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if "coordinate_convention" not in state:
+            object.__setattr__(self, "coordinate_convention", "legacy_independent")
 
     def rank_index(self, rank):
         return list(self.ranks).index(rank)
@@ -547,6 +558,7 @@ def build_descriptor_specs_from_settings(
         bound_channels = {content_id: (mu, radial_n)
                           for content_id, mu, radial_n in records}
     specs_by_M = {int(M): [] for M in settings.M_R_values}
+    coefficient_plans = {}
     for lab in labels:
         if bound_channels is not None and any(int(content_id) not in bound_channels
                                               for content_id in lab.n_tuple):
@@ -564,9 +576,21 @@ def build_descriptor_specs_from_settings(
                 else lab.angular_key()
             )
             payload = rank_block[lookup_key]
+            coefficient_plan = payload.get("coefficient_plan")
+            if coefficient_plan is not None:
+                from ye3t.couplings.canonical_ace import _accept_factorized_coordinate
+                owner = id(coefficient_plan)
+                if owner not in coefficient_plans:
+                    coefficient_plans[owner] = _accept_factorized_coordinate(coefficient_plan)
+                coefficient_plan = coefficient_plans[owner]
             ms_combinations = _coerce_ms(payload['ms_combs'], rank)
             phase = _coupled_real_phase(lab, L_R=settings.L_R, M_R=int(M_R))
             coeffs = tuple(phase * coeff for coeff in _coerce_coeffs(payload['coeffs']))
+            if coefficient_plan is not None:
+                if (settings.coordinate_convention != "canonical_normalized_blocks_v1"
+                        or coefficient_plan.get("schema") != "ye3t_canonical_ace_factorized_coordinate_v1"
+                        or normalize_compact_label(coefficient_plan["label"]) != lab or ms_combinations or coeffs):
+                    raise ValueError("Canonical factorized descriptor payload differs from its label or row representation.")
             for v_idx, variant in enumerate(variants):
                 channels = []
                 for leaf_idx, (content_id, l, mu, kappa0, kappa) in enumerate(zip(lab.n_tuple, lab.l_tuple, variant.mus, variant.kappa0s, variant.kappas)):
@@ -599,6 +623,7 @@ def build_descriptor_specs_from_settings(
                         coeffs=coeffs,
                         L_R=settings.L_R,
                         M_R=int(M_R),
+                        coefficient_plan=coefficient_plan,
                     )
                 )
     return DescriptorCollection(compact_labels=tuple(labels), specs_by_M=specs_by_M)
@@ -645,6 +670,7 @@ def _scalar_coordinate_compiler_request(request):
         "maximum_exact_symbolic_bytes",
         "maximum_coordinate_bytes",
         "constructor_backend",
+        "materialize_rows",
     }
     unsupported = set(options) - allowed_options
     if unsupported:
@@ -689,8 +715,34 @@ def _covariant_coordinate_compiler_request(request):
 
 def _compiled_scalar_coordinate_library(labels, settings, request, *, construction_backend="auto"):
     if settings.coordinate_convention == "canonical_normalized_blocks_v1":
-        if int(settings.L_R) <= 0 or request is not None:
-            raise ValueError("Canonical normalized blocks require a nonscalar ACE request without scalar options.")
+        compiler_options = {}
+        materialize_rows = True
+        if request is not None:
+            if int(settings.L_R) != 0 and set(request) - {"mode", "options"}:
+                raise ValueError("Canonical nonscalar ACE requests do not accept scalar options.")
+            mode, _options, _coordinates = _scalar_coordinate_compiler_request(request)
+            if mode == "serialized":
+                raise ValueError("Canonical normalized blocks cannot use serialized historical scalar coordinates.")
+            requested_options = dict(request.get("options", {}))
+            supported = {"maximum_unique_monomials", "maximum_term_contributions",
+                         "maximum_exact_symbolic_bytes", "maximum_coordinate_bytes",
+                         "constructor_backend", "coefficient_materialization", "coordinate_contract", "materialize_rows"}
+            unsupported = set(requested_options) - supported
+            if unsupported:
+                raise ValueError("Canonical scalar ACE compiler does not accept historical options: "
+                                 + ", ".join(sorted(unsupported)))
+            if requested_options.pop("coordinate_contract", "native_compiled") != "native_compiled":
+                raise ValueError("Canonical scalar ACE coordinates require the native_compiled contract.")
+            if requested_options.pop("coefficient_materialization", "exact") != "exact":
+                raise ValueError("Canonical scalar ACE coordinates require exact coefficient materialization.")
+            requested_backend = requested_options.pop("constructor_backend", construction_backend)
+            if construction_backend != "auto" and requested_backend != construction_backend:
+                raise ValueError("Canonical scalar constructor_backend conflicts with construction_backend.")
+            construction_backend = requested_backend
+            materialize_rows = requested_options.pop("materialize_rows", True)
+            if type(materialize_rows) is not bool:
+                raise ValueError("materialize_rows must be a bool.")
+            compiler_options = requested_options
         components = tuple(range(-int(settings.L_R), int(settings.L_R) + 1))
         if tuple(settings.M_R_values) != components:
             raise ValueError("Canonical normalized blocks require complete ordered magnetic components.")
@@ -708,11 +760,20 @@ def _compiled_scalar_coordinate_library(labels, settings, request, *, constructi
                     carrier="ACE_density", work_policy="no_coefficients")
             compiled = compile_ace_coordinate(
                 label, coordinate_convention=settings.coordinate_convention,
-                multiplicity_report=plans[key], constructor_backend=construction_backend)
+                multiplicity_report=plans[key], constructor_backend=construction_backend,
+                materialize_rows=materialize_rows,
+                **compiler_options)
             if compiled["label"] != label:
                 raise RuntimeError("ACE coordinate compiler changed the selected label.")
             records.append({"label": label.to_dict(), "certificate": dict(compiled["certificate"])})
             table = compiled["coefficient_table"]
+            if not materialize_rows:
+                for M in components:
+                    data[M].setdefault(label.rank, {})[label.full_key()] = {
+                        "rank": int(label.rank), "ms_combs": [], "coeffs": [],
+                        "coefficient_plan": compiled["coefficient_plan"],
+                    }
+                continue
             if tuple(table.component_M_R) != components:
                 raise RuntimeError("ACE coordinate compiler returned an inconsistent magnetic axis.")
             for component, M in enumerate(components):
@@ -747,6 +808,8 @@ def _compiled_scalar_coordinate_library(labels, settings, request, *, constructi
     if int(settings.L_R) != 0:
         request = _covariant_coordinate_compiler_request(request)
     mode, options, serialized_coordinates = _scalar_coordinate_compiler_request(request)
+    if "materialize_rows" in options:
+        raise ValueError("materialize_rows requires canonical_normalized_blocks_v1 coordinates.")
     if mode == "serialized":
         if int(settings.L_R) != 0:
             raise ValueError("Serialized scalar coordinates require L_R=0.")
@@ -853,6 +916,7 @@ def _compiled_scalar_coordinate_library(labels, settings, request, *, constructi
                     }
                     covariant_coordinates[label] = compile_ace_coordinate(
                         label, multiplicity_report=membership(label),
+                        coordinate_convention="legacy_independent",
                         **{key: value for key, value in options.items()
                                   if key in supported_options}
                     )

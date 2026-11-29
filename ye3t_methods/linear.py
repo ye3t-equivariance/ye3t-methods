@@ -107,6 +107,12 @@ def _density_full_m_coefficient_hash(ordered):
     for rows in ordered:
         digest.update(struct.pack("<q", len(rows)))
         for spec in rows:
+            plan = getattr(spec, "coefficient_plan", None)
+            if plan is not None:
+                digest.update(b"canonical_factorized_coordinate_v1")
+                digest.update(plan["coefficient_identity"].encode("ascii"))
+                digest.update(struct.pack("<q", int(spec.M_R)))
+                continue
             coefficients = np.asarray(spec.coeffs, dtype=np.complex128)
             if not np.isfinite(coefficients).all():
                 raise ValueError("Density full-M compiler has nonfinite coefficients.")
@@ -191,13 +197,17 @@ def _validate_density_full_m_intertwiner(ordered, L):
 
 def _density_full_m_compiler_record(calculator, ordered):
     blocks = []
+    coefficient_plans, plan_indices = [], {}
+    frozen = any(getattr(spec, "coefficient_plan", None) is not None for rows in ordered for spec in rows)
+    canonical_rows = not frozen and any("|coordinate_convention=canonical_normalized_blocks_v1" in spec.key
+                                       for rows in ordered for spec in rows)
     for rows in ordered:
         block = []
         for spec in rows:
             coefficients = np.asarray(spec.coeffs, dtype=np.complex128)
             if not np.isfinite(coefficients).all():
                 raise ValueError("Density full-M compiler produced nonfinite coefficients.")
-            block.append({
+            record = {
                 "key": spec.key, "label": spec.label.to_dict(),
                 "channels": [{name: _full_m_json_ready(getattr(channel, name))
                               for name in channel.__record_fields__}
@@ -206,14 +216,35 @@ def _density_full_m_compiler_record(calculator, ordered):
                 "coeffs": [[float(value.real), float(value.imag)]
                            for value in coefficients],
                 "L_R": int(spec.L_R), "M_R": int(spec.M_R),
-            })
+            }
+            if frozen:
+                from ye3t.couplings.canonical_ace import _accept_factorized_coordinate
+                from ye3t_methods.atomistic.equivariant_calc.descriptor_sets import _coupled_real_phase
+
+                plan = getattr(spec, "coefficient_plan", None)
+                if plan is None or spec.ms_combinations or spec.coeffs:
+                    raise ValueError("Frozen full-M artifacts require supplied plans for every feature.")
+                plan = _accept_factorized_coordinate(plan)
+                identity = plan["coefficient_identity"]
+                if identity not in plan_indices:
+                    plan_indices[identity] = len(coefficient_plans)
+                    coefficient_plans.append(plan)
+                record["coefficient_plan_ref"] = plan_indices[identity]
+                phase = complex(_coupled_real_phase(spec.label, L_R=spec.L_R, M_R=spec.M_R))
+                record["coupled_phase"] = [float(phase.real), float(phase.imag)]
+            block.append(record)
         blocks.append(block)
     return {
-        "schema": "ye3t_density_full_m_compiler_v1",
+        "schema": ("ye3t_density_full_m_compiler_v2" if frozen else
+                   "ye3t_density_full_m_compiler_v3" if canonical_rows else "ye3t_density_full_m_compiler_v1"),
         "site_basis": serialize_site_basis_config(calculator.site_basis_config),
         "compact_labels": [label.to_dict() for label in calculator.labels],
         "specs_by_M": blocks,
         "coefficient_sha256": _density_full_m_coefficient_hash(ordered),
+        **({"coefficient_plans": coefficient_plans,
+            "coupled_phase_convention": "ye3t_global_real_form_phase_v1"} if frozen else {}),
+        **({"coordinate_convention": "canonical_normalized_blocks_v1",
+            "coupled_phase_convention": "ye3t_global_real_form_phase_v1"} if canonical_rows else {}),
     }
 
 
@@ -300,11 +331,23 @@ def _read_legacy_composite(target):
             raise ValueError("Promoted portfolio differs from its compiler-owned program/readout plan.")
     metadata = composite["metadata"]
     model = manifest["model"]
-    count = int(metadata["feature_count"])
-    if (count <= 0 or count != int(model["feature_count"]) or
-            count != int(metadata["ordinary_feature_count"]) + int(metadata["tagged_feature_count"]) or
-            int(model["ordinary_feature_count"]) != int(metadata["ordinary_feature_count"]) or
-            int(model["tagged_feature_count"]) != int(metadata["tagged_feature_count"])):
+    count_keys = ("feature_count", "ordinary_feature_count", "tagged_feature_count")
+    supplied_counts = {key for key in count_keys if key in metadata}
+    if not supplied_counts:
+        if (metadata.get("schema") != "ye3t_cost_comparison_promoted_composite_v1" or
+                metadata.get("system") != manifest.get("system") or
+                metadata.get("model") != model.get("name")):
+            raise ValueError("Missing composite feature counts require the promoted composite v1 metadata schema and matching model identity.")
+        counts = model
+    elif supplied_counts != set(count_keys):
+        raise ValueError("Composite feature counts differ from the promoted manifest: partial metadata counts.")
+    else:
+        counts = metadata
+    count, ordinary_count, tagged_count = (int(counts[key]) for key in count_keys)
+    if (min(count, ordinary_count, tagged_count) <= 0 or
+            count != ordinary_count + tagged_count or
+            any(int(counts[key]) != int(model[key]) for key in count_keys) or
+            len(model["feature_indices"]) != count):
         raise ValueError("Composite feature counts differ from the promoted manifest.")
     species = tuple(composite["species_order"])
     if not species or len(set(species)) != len(species) or species != tuple(manifest["reference_potential"]["type_order"]):
@@ -723,6 +766,8 @@ def _rank_values(value, ranks, name):
 
 # Outputs differentiated together in one batched reverse pass.
 _EDGE_DERIVATIVE_OUTPUT_CHUNK = 256
+# Target workspace: one seed is the minimum work unit and may exceed this size.
+_DENSITY_SUMMED_SEED_WORKSPACE_BYTES = 32 * 1024 * 1024
 
 
 def _edge_output_derivatives(outputs, displacements):
@@ -1251,7 +1296,7 @@ class Basis:
         """
         if getattr(self, "_compiler_scalar", False):
             return deepcopy(self._resolved["request"])
-        if self.source != "configured" or len(self._resolved["components"]) != 1:
+        if self.source not in {"configured", "tagged_star"} or len(self._resolved["components"]) != 1:
             raise ValueError("A Cauchy compiler request requires one configured component.")
         component = self._resolved["components"][0]
         if component["kind"] != "tagged":
@@ -1350,7 +1395,7 @@ class Basis:
             raise RuntimeError("Density full-M compiler labels disagree with exact preview.")
         return tuple(labels)
 
-    def _materialize_density_multiplets(self, component):
+    def _materialize_density_multiplets(self, component, *, _canonical_factorized=False, _canonical_expanded=False):
         from ye3t_methods.atomistic.equivariant_calc.descriptor_sets import build_descriptor_specs_from_settings
 
         target = self._resolved["representation"]["parent"]
@@ -1378,10 +1423,16 @@ class Basis:
                      for rank in ranks)
         lmax = tuple(component["lmax_per_rank"][str(rank)] for rank in ranks)
         representation = YE3TRepresentation.ace(
-            basis_mode=None, fast_path_policy="disable",
+            basis_mode=None, fast_path_policy="auto" if _canonical_factorized else "disable",
             metadata={"global_young_sector": "(N)",
                       "basis_convention": "pace_complex_magnetic_y00_1"})
+        from ye3t_methods.atomistic.cache import DescriptorBuildCache
+        cache = self._construction["runtime"].get("cache", {})
+        cache_mode = self._resolved["runtime"]["cache"]["mode"]
         descriptor = YE3TDescriptors.ace({
+            "descriptor_cache": DescriptorBuildCache(cache_dir=cache.get("directory"),
+                cache_mode=None if cache_mode == "auto" else cache_mode),
+            "use_descriptor_cache": cache_mode != "off",
             "elements": self.elements,
             "type_map": {name: index for index, name in enumerate(self.elements)},
             "cutoff": self.cutoff, "ranks": ranks, "basis_type": "no_charge",
@@ -1391,7 +1442,20 @@ class Basis:
             "parity_filter": ("natural" if target["parity"] ==
                               ("odd" if L % 2 else "even") else "none"),
             **({"_physical_content_channels": physical_channels} if bound else {}),
-            "factorized_descriptor_runtime_policy": "disable",
+            "factorized_descriptor_runtime_policy": "auto" if _canonical_factorized else "disable",
+            "settings": {
+                    "ranks": ranks, "basis_type": "no_charge", "elems": self.elements,
+                    "k_o_max": 0, "k_max": [0]*len(ranks), "nmax": nmax,
+                    "lmax": lmax, "lmin": [0]*len(ranks), "L_R": L,
+                    "M_R_values": list(range(-L, L+1)),
+                    "coordinate_convention": ("canonical_normalized_blocks_v1"
+                        if _canonical_factorized or _canonical_expanded else "legacy_independent"),
+                    "aux_lmax": 0 if _canonical_factorized or _canonical_expanded else 1,
+                    "parity_filter": ("natural" if target["parity"] ==
+                                      ("odd" if L % 2 else "even") else "none")},
+            **({"scalar_coordinate_compiler": {"options": {"materialize_rows": not _canonical_factorized,
+                    "constructor_backend": self._resolved["runtime"].get("construction", {}).get("backend", "auto")}}}
+               if _canonical_factorized or _canonical_expanded else {}),
             "site_basis_config": self._density_full_m_site_config(component),
             "representation": representation, "backend": "pytorch",
             "strict_backend": True, "validate_backend": True, "device": "cpu",
@@ -1413,7 +1477,8 @@ class Basis:
                     reference_columns
                     for M, rows in zip(range(-L, L + 1), ordered))):
             raise RuntimeError("Density full-M magnetic blocks differ in compiler label order.")
-        _validate_density_full_m_intertwiner(ordered, L)
+        if not (_canonical_factorized or _canonical_expanded):
+            _validate_density_full_m_intertwiner(ordered, L)
         self.source = "density"
         self.backend = "pytorch"
         self._descriptor = descriptor
@@ -1432,6 +1497,53 @@ class Basis:
             chemical_kind=chemical["kind"], physical_eta_bound=bound,
             multiplet=True)
         self._resolved["output_layout"] = "atoms_multiplets_real_tesseral_M"
+        self._coefficient_layout = "factorized" if _canonical_factorized else "expanded" if _canonical_expanded else "legacy"
+        descriptor.metadata["coefficient_layout"] = self._coefficient_layout
+
+    def _materialize_canonical_density_scalar(self, component, layout):
+        """Construct L0 canonical coordinates directly, preserving scalar readout axes."""
+        labels = self._density_multiplet_compact_labels(component)
+        ranks = tuple(int(rank) for rank in component["ranks"])
+        chemical = component["single_factors"]["chemical"]
+        bound = chemical["kind"] == "fixed_embedding" or len(self.elements) > 1
+        physical_channels = tuple((int(row["compiler_content_id"]),
+            int(row["chemical"]["chemical_index"]), int(row["native_pace_n"]))
+            for row in component["physical_eta_by_center"][self.elements[0]])
+        if any(tuple((int(row["compiler_content_id"]), int(row["chemical"]["chemical_index"]),
+                      int(row["native_pace_n"])) for row in component["physical_eta_by_center"][center])
+               != physical_channels for center in self.elements[1:]):
+            raise RuntimeError("Physical eta bindings differ between central species.")
+        nmax = tuple(max(component["active_compiler_content_ids_by_rank"][str(rank)]) if bound
+                     else component["nmax_per_rank"][str(rank)] for rank in ranks)
+        settings = {"ranks": ranks, "basis_type": "no_charge", "elems": self.elements,
+            "k_o_max": 0, "k_max": [0]*len(ranks), "nmax": nmax,
+            "lmax": tuple(component["lmax_per_rank"][str(rank)] for rank in ranks),
+            "lmin": [0]*len(ranks), "L_R": 0, "M_R_values": [0],
+            "coordinate_convention": "canonical_normalized_blocks_v1"}
+        from ye3t_methods.atomistic.cache import DescriptorBuildCache
+        cache = self._construction["runtime"].get("cache", {})
+        mode = self._resolved["runtime"]["cache"]["mode"]
+        descriptor = YE3TDescriptors.ace({"elements": self.elements,
+            "type_map": {name: index for index, name in enumerate(self.elements)},
+            "cutoff": self.cutoff, "settings": settings, "compact_labels": labels,
+            "scalar_coordinate_compiler": {"options": {"materialize_rows": layout == "expanded",
+                "constructor_backend": self._resolved["runtime"].get("construction", {}).get("backend", "auto")}},
+            "descriptor_cache": DescriptorBuildCache(cache_dir=cache.get("directory"),
+                cache_mode=None if mode == "auto" else mode), "use_descriptor_cache": mode != "off",
+            **({"_physical_content_channels": physical_channels} if bound else {}),
+            "factorized_descriptor_runtime_policy": "disable" if layout == "expanded" else "auto",
+            "site_basis_config": {**self._density_full_m_site_config(component),
+                "source_backend": "auto" if self._resolved["runtime"]["evaluator"] == "auto" else "torch"},
+            "representation": YE3TRepresentation.ace(basis_mode=None, fast_path_policy="auto"),
+            "backend": "pytorch", "strict_backend": True, "device": "cpu"})
+        expected = self.catalogue.counts()["by_component"][component["name"]]["all_centers"]
+        if len(descriptor.descriptor_specs) != expected:
+            raise RuntimeError("Canonical scalar descriptor axes differ from the compiler count.")
+        self.source, self.backend, self._descriptor = "density", "pytorch", descriptor
+        self._coefficient_layout = "expanded" if layout == "expanded" else "factorized"
+        descriptor.metadata["coefficient_layout"] = self._coefficient_layout
+        self._labels = _density_labels(descriptor.descriptor_specs, self.elements,
+            pace_public_index=True, chemical_kind=chemical["kind"], physical_eta_bound=bound)
 
     def _density_full_m_site_config(self, component):
         radial = component["single_factors"]["radial"]
@@ -1499,10 +1611,17 @@ class Basis:
             materialize(self)
             return
         if component["kind"] == "density":
+            layout = self._resolved["runtime"].get("construction", {}).get("coefficient_layout", "auto")
+            if ordinary_catalogue is None and self._resolved["runtime"]["evaluator"] == "native_cpu":
+                raise ValueError("Canonical density Basis.create returns descriptor columns through Torch; select runtime.evaluator='torch' or 'auto'. Fitted LinearModel energy/force evaluation supports native_cpu.")
             if self._resolved["representation"]["parent"]["L"] > 0:
                 if ordinary_catalogue is not None:
                     raise ValueError("Scalar ordinary catalogue cannot bind a full-M density basis.")
-                self._materialize_density_multiplets(component)
+                self._materialize_density_multiplets(component,
+                    _canonical_factorized=layout != "expanded", _canonical_expanded=layout == "expanded")
+                return
+            if ordinary_catalogue is None:
+                self._materialize_canonical_density_scalar(component, layout)
                 return
             from ye3t_methods.ace.catalogue_selection import resolve_ordinary_scalar_catalogues
             from ye3t_methods.ace.lammps_export import compile_ordinary_scalar_catalogue
@@ -1835,7 +1954,7 @@ class Basis:
             "ye3t_methods_public_label_convention")
         pace_public_index = False
         physical_eta_bound = any(
-            str(spec.key).endswith("|physical_eta_bound")
+            "physical_eta_bound" in str(spec.key).split("|")
             for spec in bundle.descriptor_specs)
         if physical_eta_bound and (not isinstance(label_convention, dict) or
                                    label_convention.get("schema") !=
@@ -2080,7 +2199,20 @@ class Basis:
 
     @property
     def resolved(self):
-        return deepcopy(self._resolved)
+        """Return current build metadata without changing the saved resolution."""
+        payload = deepcopy(self._resolved)
+        if (self.source == "configured" and payload["runtime"]["evaluator"] == "native_cpu"
+                and any(row["kind"] == "density" and row["radial_family"] == "pace_chebexp_cos"
+                        for row in payload["components"])):
+            report = payload["capability_report"]
+            report.update(basis_create_available=False, selected_evaluator=None,
+                basis_create_reason="Canonical density descriptor columns require runtime.evaluator='torch' or 'auto'; fitted LinearModel energy/force evaluation supports native_cpu.")
+            for row in payload["components"]:
+                if row["kind"] == "density" and row["radial_family"] == "pace_chebexp_cos":
+                    local = report.get("component_runtime", {}).get(row["name"])
+                    if local is not None:
+                        local.update(basis_create_available=False, selected_evaluator=None)
+        return payload
 
     def create(self, atoms, *, derivatives=False, bindings=None):
         """Evaluate descriptors; optionally return their position derivatives.
@@ -2102,9 +2234,11 @@ class Basis:
         species-separated rows.
 
         Scalar tagged image bases use the analytic product-rule evaluator.
-        Density, shell-density and tagged carrier bases differentiate their
-        own evaluator with respect to each edge displacement; combined bases
-        concatenate their components. Portable archives provide ``"summed"``.
+        Canonical factorized scalar density summed derivatives use the existing
+        analytic product and source adjoints. Full/root-resolved density,
+        shell-density and tagged carrier derivatives use their evaluator's
+        edge-displacement route; combined bases concatenate their components.
+        Portable archives provide ``"summed"``.
         """
         if not isinstance(derivatives, bool) and derivatives not in ("full", "summed"):
             raise ValueError("derivatives must be False, True, 'full', or 'summed'.")
@@ -2134,6 +2268,10 @@ class Basis:
                 return (np.concatenate(tuple(part[0] for part in parts), axis=1),
                         np.concatenate(tuple(part[1] for part in parts),
                                        axis=0 if mode == "summed" else 1))
+            if (mode == "summed" and self.source == "density" and
+                    not getattr(self, "_density_full_m", False) and
+                    getattr(self, "_coefficient_layout", None) == "factorized"):
+                return self._density_summed_position_jacobian(atoms)
             values, edges, edge_derivatives = self._edge_position_derivatives(atoms)
             with torch.no_grad():
                 jacobian = _position_jacobian_from_edges(edge_derivatives, edges, len(atoms), mode)
@@ -2271,6 +2409,45 @@ class Basis:
         if self.source == "legacy_composite":
             raise RuntimeError("The legacy composite has no standalone ordered descriptor rows.")
         raise NotImplementedError(f"Position derivatives are not available for {self.source!r} bases.")
+
+    def _density_summed_position_jacobian(self, atoms):
+        """Adapt the existing analytic summed derivative to public scalar arrays."""
+        from ye3t_methods.atomistic.equivariant_calc.gradients import descriptor_sum_position_jacobian_analytic_product
+        from ye3t_methods.atomistic.equivariant_calc.ace_eval_v2 import checked_real_scalar_projection
+
+        if self._descriptor is None:
+            raise RuntimeError("A loaded model retains label identity; construct a Basis to evaluate standalone descriptors.")
+        descriptor = self._descriptor._require_runtime()
+        neighbor = descriptor._neighbor_data(atoms)
+        charges, auxiliary = descriptor._auxiliary_inputs(atoms, neighbor)
+        if charges is not None or auxiliary is not None:
+            raise NotImplementedError(
+                "Position derivatives of charge- or moment-dependent density channels are not available.")
+        calculator = descriptor.calculator
+        dtype, device = calculator.site_basis_config.dtype, calculator.device
+        positions = torch.as_tensor(np.asarray(neighbor.positions), dtype=dtype, device=device)
+        cell = torch.as_tensor(np.asarray(neighbor.cell), dtype=dtype, device=device)
+        edges = torch.as_tensor(np.asarray(neighbor.edge_index), dtype=torch.long, device=device)
+        shifts = torch.as_tensor(np.asarray(neighbor.shifts), dtype=dtype, device=device)
+        types = torch.as_tensor(np.asarray(neighbor.atom_types), dtype=torch.long, device=device)
+        complex_size = torch.empty((), dtype=calculator.site_basis_config.complex_dtype).element_size()
+        chunk = min(_EDGE_DERIVATIVE_OUTPUT_CHUNK, max(1,
+            _DENSITY_SUMMED_SEED_WORKSPACE_BYTES //
+            (max(1, len(atoms)) * max(1, len(self.labels)) * complex_size)))
+        with torch.no_grad():
+            values, jacobian = descriptor_sum_position_jacobian_analytic_product(
+                calculator._runtime(positions.device), positions, cell, edges, types,
+                descriptor.descriptor_specs, shifts=shifts, real_if_scalar=True, chunk_size=chunk)
+            values = checked_real_scalar_projection(values, imag_tol=1e-10,
+                context="scalar density summed values")
+            jacobian = checked_real_scalar_projection(jacobian, imag_tol=1e-10,
+                context="scalar density summed position Jacobian")
+        if (tuple(values.shape) != (len(atoms), len(self.labels)) or
+                tuple(jacobian.shape) != (len(self.labels), 3*len(atoms))):
+            raise RuntimeError("Scalar density summed derivatives returned invalid axes.")
+        if not bool(torch.isfinite(values).all()) or not bool(torch.isfinite(jacobian).all()):
+            raise FloatingPointError("Density summed position derivatives are nonfinite.")
+        return (values.cpu().numpy(), jacobian.reshape(len(self.labels), len(atoms), 3).cpu().numpy())
 
     def _density_edge_derivatives(self, atoms):
         from ye3t_methods.atomistic.equivariant_calc.gradients import edge_vectors_from_positions
@@ -2564,7 +2741,7 @@ class Basis:
                     f"features={len(self.labels)})")
         if hasattr(self, "_resolution"):
             return (f"Basis(source={self.source}, elements={self.elements}, cutoff_A={self.cutoff:g}, "
-                    f"create_available={self._resolution.capability_report['basis_create_available']})")
+                    f"create_available={self.resolved['capability_report']['basis_create_available']})")
         if self.source == "legacy_composite":
             return (f"Basis(source=legacy_composite, elements={self.elements}, "
                     f"cutoff_A={self.cutoff:g}, features={self._resolved['feature_count']}, "
@@ -2609,12 +2786,14 @@ def _read_density_full_m_artifact(payload):
     from .tesseral_targets import cartesian_tesseral_convention_hash
 
     if payload.get("schema") not in {"ye3t_methods_density_full_m_per_atom_v1",
-                                     "ye3t_methods_density_full_m_per_atom_v2"}:
+                                     "ye3t_methods_density_full_m_per_atom_v2",
+                                     "ye3t_methods_density_full_m_per_atom_v3",
+                                     "ye3t_methods_density_full_m_per_atom_v4"}:
         raise ValueError("Unknown density full-M artifact schema.")
     allowed = {"schema", "construction", "resolution_sha256", "compiled_density",
                "compiler_hash", "selected_coordinate_ids", "coordinate_convention",
                "real_form_sha256", "validation", "fit", "self_hash"}
-    if payload["schema"] == "ye3t_methods_density_full_m_per_atom_v2":
+    if payload["schema"] != "ye3t_methods_density_full_m_per_atom_v1":
         allowed.add("native_property_plan")
     if (set(payload) != allowed or not isinstance(payload["self_hash"], str) or
             hashlib.sha256(_full_m_canonical_bytes({
@@ -2649,15 +2828,36 @@ def _read_density_full_m_artifact(payload):
     component = basis._resolved["components"][0]
     expected_labels = basis._density_multiplet_compact_labels(component)
     compiled = payload["compiled_density"]
-    if (not isinstance(compiled, dict) or set(compiled) != {
+    frozen = isinstance(compiled, dict) and compiled.get("schema") == "ye3t_density_full_m_compiler_v2"
+    canonical_rows = isinstance(compiled, dict) and compiled.get("schema") == "ye3t_density_full_m_compiler_v3"
+    compiler_fields = {
             "schema", "site_basis", "compact_labels", "specs_by_M",
-            "coefficient_sha256"} or
-            compiled["schema"] != "ye3t_density_full_m_compiler_v1" or
+            "coefficient_sha256"}
+    if frozen:
+        compiler_fields |= {"coefficient_plans", "coupled_phase_convention"}
+    if canonical_rows:
+        compiler_fields |= {"coordinate_convention", "coupled_phase_convention"}
+    if (not isinstance(compiled, dict) or set(compiled) != compiler_fields or
+            compiled["schema"] not in {"ye3t_density_full_m_compiler_v1", "ye3t_density_full_m_compiler_v2", "ye3t_density_full_m_compiler_v3"} or
+            frozen != (payload["schema"] == "ye3t_methods_density_full_m_per_atom_v3") or
+            canonical_rows != (payload["schema"] == "ye3t_methods_density_full_m_per_atom_v4") or
             hashlib.sha256(_full_m_canonical_bytes(compiled)).hexdigest() !=
             payload["compiler_hash"] or
             [label.to_dict() for label in expected_labels] !=
             compiled["compact_labels"]):
         raise ValueError("Density full-M compiler labels or hash changed.")
+    if canonical_rows and (compiled["coordinate_convention"] != "canonical_normalized_blocks_v1" or
+            compiled["coupled_phase_convention"] != "ye3t_global_real_form_phase_v1"):
+        raise ValueError("Density full-M canonical row coordinate or phase convention changed.")
+    coefficient_plans, used_plans = (), set()
+    if frozen:
+        from ye3t.couplings.canonical_ace import _accept_factorized_coordinate
+        if (compiled["coupled_phase_convention"] != "ye3t_global_real_form_phase_v1"
+                or not isinstance(compiled["coefficient_plans"], list) or not compiled["coefficient_plans"]):
+            raise ValueError("Density full-M frozen coefficient registry or phase convention is invalid.")
+        coefficient_plans = tuple(_accept_factorized_coordinate(plan) for plan in compiled["coefficient_plans"])
+        if len({plan["coefficient_identity"] for plan in coefficient_plans}) != len(coefficient_plans):
+            raise ValueError("Density full-M frozen coefficient registry has duplicate programs.")
     site = deserialize_site_basis_config(compiled["site_basis"])
     expected_site = deserialize_site_basis_config(
         basis._density_full_m_site_config(component))
@@ -2674,9 +2874,10 @@ def _read_density_full_m_artifact(payload):
             raise ValueError("Density full-M magnetic block width differs from count.")
         rows = []
         for raw in raw_rows:
-            if not isinstance(raw, dict) or set(raw) != {
+            spec_fields = {
                     "key", "label", "channels", "ms_combinations", "coeffs",
-                    "L_R", "M_R"}:
+                    "L_R", "M_R"} | ({"coefficient_plan_ref", "coupled_phase"} if frozen else set())
+            if not isinstance(raw, dict) or set(raw) != spec_fields:
                 raise ValueError("Density full-M descriptor specification is invalid.")
             label = CompactLabel.from_dict(raw["label"])
             if label not in expected_labels or raw["L_R"] != L or raw["M_R"] != M:
@@ -2700,7 +2901,7 @@ def _read_density_full_m_artifact(payload):
                 raise ValueError("Density full-M source channels differ from label or species.")
             if (not isinstance(raw["ms_combinations"], list) or
                     not isinstance(raw["coeffs"], list) or
-                    not raw["coeffs"] or
+                    (not raw["coeffs"] and not frozen) or
                     len(raw["ms_combinations"]) != len(raw["coeffs"])):
                 raise ValueError("Density full-M coefficient term rows are invalid.")
             ms_rows = tuple(tuple(row) for row in raw["ms_combinations"])
@@ -2715,15 +2916,28 @@ def _read_density_full_m_artifact(payload):
                    for value in raw["coeffs"]):
                 raise ValueError("Density full-M coefficient pairs are invalid.")
             coefficients = tuple(complex(*value) for value in raw["coeffs"])
+            coefficient_plan = None
+            if frozen:
+                from ye3t_methods.atomistic.equivariant_calc.descriptor_sets import _coupled_real_phase
+                index = raw["coefficient_plan_ref"]
+                phase = complex(_coupled_real_phase(label, L_R=L, M_R=M))
+                if (type(index) is not int or not 0 <= index < len(coefficient_plans)
+                        or ms_rows or coefficients or raw["coupled_phase"] != [phase.real, phase.imag]
+                        or CompactLabel.from_dict(coefficient_plans[index]["label"]) != label):
+                    raise ValueError("Density full-M frozen coefficient binding or phase changed.")
+                coefficient_plan = coefficient_plans[index]
+                used_plans.add(index)
             bound = (component["single_factors"]["chemical"]["kind"] ==
                      "fixed_embedding" or len(basis.elements) > 1)
             key_suffix = f"|M={M}" + ("|physical_eta_bound" if bound else "")
+            if frozen or canonical_rows:
+                key_suffix += "|coordinate_convention=canonical_normalized_blocks_v1"
             if (not isinstance(raw["key"], str) or
                     not raw["key"].startswith(label.full_key() + "|variant=") or
                     not raw["key"].endswith(key_suffix)):
                 raise ValueError("Density full-M descriptor key changed.")
             rows.append(DescriptorSpec(raw["key"], label, channels, ms_rows,
-                                       coefficients, L, M))
+                                       coefficients, L, M, coefficient_plan=coefficient_plan))
         ordered.append(tuple(rows))
     ordered = tuple(ordered)
     reference = tuple((spec.label, spec.channels,
@@ -2741,7 +2955,11 @@ def _read_density_full_m_artifact(payload):
             _density_full_m_coefficient_hash(ordered) !=
             compiled["coefficient_sha256"]):
         raise ValueError("Density full-M rank counts or coefficient bytes changed.")
-    _validate_density_full_m_intertwiner(ordered, L)
+    if frozen:
+        if used_plans != set(range(len(coefficient_plans))):
+            raise ValueError("Density full-M frozen coefficient registry has unused programs.")
+    elif not canonical_rows:
+        _validate_density_full_m_intertwiner(ordered, L)
     if (component["single_factors"]["chemical"]["kind"] == "fixed_embedding" or
             len(basis.elements) > 1):
         for spec in ordered[L]:
@@ -2754,6 +2972,11 @@ def _read_density_full_m_artifact(payload):
                 if (channel.mu != int(row["chemical"]["chemical_index"]) or
                         channel.n != int(row["native_pace_n"])):
                     raise ValueError("Density full-M physical content mapping changed.")
+    elif frozen or canonical_rows:
+        if any(channel.n != content_id or channel.mu != 0
+               for spec in ordered[L]
+               for content_id, channel in zip(spec.label.n_tuple, spec.channels)):
+            raise ValueError("Canonical density full-M physical content mapping changed.")
     labels = _density_labels(ordered[L], basis.elements, pace_public_index=True,
                              chemical_kind=component["single_factors"]["chemical"]["kind"],
                              physical_eta_bound=(
@@ -2768,7 +2991,7 @@ def _read_density_full_m_artifact(payload):
     basis._density_full_m_specs = ordered
     basis._density_full_m_evaluator = ACECovariantEvaluator(
         site, backend="pytorch", strict_backend=True, validate_backend=True,
-        factorized_descriptor_runtime_policy="disable")
+        factorized_descriptor_runtime_policy="auto" if frozen else "disable")
     basis._density_full_m_type_map = {
         name: index for index, name in enumerate(basis.elements)}
     basis._density_full_m = True
@@ -2835,7 +3058,7 @@ def _read_density_full_m_artifact(payload):
             cartesian_tesseral_convention_hash(L, parent["parity"])):
         raise ValueError("Density full-M Cartesian convention changed.")
     fitted["beta"] = beta
-    if (payload["schema"] == "ye3t_methods_density_full_m_per_atom_v2" and
+    if (payload["schema"] != "ye3t_methods_density_full_m_per_atom_v1" and
             payload["native_property_plan"] !=
             _density_full_m_property_plan(basis, fitted, convention)):
         raise ValueError("Density native property plan differs from compiler and fit.")
@@ -2845,10 +3068,11 @@ def _read_density_full_m_artifact(payload):
 
 
 def _density_full_m_property_plan(basis, fitted, convention):
-    """Bind the saved complex compiler rows to one native source and readout."""
+    """Bind saved compiler coefficients to one source and property readout."""
     from ye3t.core.tesseral import real_tesseral_to_complex_multiplet
 
     compiled = basis._density_full_m_compiled_record
+    frozen = compiled["schema"] == "ye3t_density_full_m_compiler_v2"
     blocks = compiled["specs_by_M"]
     identifiers = [label.identity for label in basis.labels]
     if (len(blocks) != 2 * convention["L"] + 1 or
@@ -2860,18 +3084,26 @@ def _density_full_m_property_plan(basis, fitted, convention):
         centers = {row["channels"][0]["mu0"] for row in rows}
         if len(centers) != 1:
             raise ValueError("Density native plan center species changes across M.")
-        features.append({
+        feature = {
             "coordinate_id": coordinate_id,
             "compiler_feature_index": index,
             "center_type": int(next(iter(centers))),
             "spec_keys_by_M": [row["key"] for row in rows],
-        })
+        }
+        if frozen:
+            references = {row["coefficient_plan_ref"] for row in rows}
+            phases = {tuple(row["coupled_phase"]) for row in rows}
+            if len(references) != 1 or len(phases) != 1:
+                raise ValueError("Density frozen property plan changes its coefficient program or phase across M.")
+            feature["coefficient_plan_ref"] = int(next(iter(references)))
+            feature["coupled_phase"] = list(next(iter(phases)))
+        features.append(feature)
     matrix = real_tesseral_to_complex_multiplet(
         torch.eye(2 * convention["L"] + 1, dtype=torch.float64),
         convention["L"]).numpy()
     component = basis._resolved["components"][0]
     plan = {
-        "schema": "ye3t_density_full_m_native_property_plan_v1",
+        "schema": "ye3t_density_full_m_native_property_plan_v2" if frozen else "ye3t_density_full_m_native_property_plan_v1",
         "compiler_hash": basis._density_full_m_plan_hash,
         "coefficient_sha256": compiled["coefficient_sha256"],
         "real_form_sha256": basis._density_full_m_convention_hash,
@@ -2899,6 +3131,8 @@ def _density_full_m_property_plan(basis, fitted, convention):
                 _full_m_json_ready(fitted))).hexdigest(),
         },
         "provenance": "ye3t.couplings.compile",
+        **({"coefficient_layout": "frozen_canonical_factorized",
+            "coupled_phase_convention": compiled["coupled_phase_convention"]} if frozen else {}),
     }
     plan = _full_m_json_ready(plan)
     plan["self_hash"] = hashlib.sha256(_full_m_canonical_bytes(plan)).hexdigest()
@@ -3230,7 +3464,7 @@ def _bind_density_public_labels(basis, fitted):
             if metadata.get(name) is not None:
                 fitted.fit_metadata[name] = deepcopy(metadata[name])
     if hasattr(basis, "_resolution"):
-        physical_eta_bound = any(str(spec.key).endswith("|physical_eta_bound")
+        physical_eta_bound = any("physical_eta_bound" in str(spec.key).split("|")
                                  for spec in fitted.descriptor_specs)
         fitted.fit_metadata["ye3t_methods_public_label_convention"] = {
             "schema": ("ye3t_methods_density_pace_labels_v3" if physical_eta_bound
@@ -4238,7 +4472,7 @@ class LinearModel:
             if backend == "native_cpu":
                 convention = (self._fitted.fit_metadata or {}).get(
                     "ye3t_methods_public_label_convention", {})
-                if (any(str(spec.key).endswith("|physical_eta_bound")
+                if (any("physical_eta_bound" in str(spec.key).split("|")
                         for spec in self._fitted.descriptor_specs) or
                     (len(self.basis.elements) > 1 and
                      convention.get("schema") in {
@@ -4595,7 +4829,11 @@ class LinearModel:
                 }
             else:
                 payload = {
-                    "schema": "ye3t_methods_density_full_m_per_atom_v2",
+                    "schema": ("ye3t_methods_density_full_m_per_atom_v4"
+                               if self.basis._density_full_m_compiled_record["schema"] == "ye3t_density_full_m_compiler_v3" else
+                               "ye3t_methods_density_full_m_per_atom_v3"
+                               if self.basis._density_full_m_compiled_record["schema"] == "ye3t_density_full_m_compiler_v2"
+                               else "ye3t_methods_density_full_m_per_atom_v2"),
                     "construction": self.basis._construction,
                     "resolution_sha256": self.basis._resolution.sha256,
                     "compiled_density": self.basis._density_full_m_compiled_record,
@@ -4719,7 +4957,9 @@ class LinearModel:
                 from .shell_linear import read_shell_model
                 return read_shell_model(payload)
             if payload.get("schema") in {"ye3t_methods_density_full_m_per_atom_v1",
-                                          "ye3t_methods_density_full_m_per_atom_v2"}:
+                                          "ye3t_methods_density_full_m_per_atom_v2",
+                                          "ye3t_methods_density_full_m_per_atom_v3",
+                                          "ye3t_methods_density_full_m_per_atom_v4"}:
                 return _read_density_full_m_artifact(payload)
             if payload.get("schema") in {"ye3t_methods_tagged_full_m_per_atom_v1",
                                          "ye3t_methods_tagged_full_m_per_atom_v2"}:
@@ -4928,7 +5168,7 @@ class LinearModel:
             self._validate_density_reference_energies()
             convention = (self._fitted.fit_metadata or {}).get(
                 "ye3t_methods_public_label_convention", {})
-            if (any(str(spec.key).endswith("|physical_eta_bound")
+            if (any("physical_eta_bound" in str(spec.key).split("|")
                     for spec in self._fitted.descriptor_specs) or
                 (len(self.basis.elements) > 1 and
                  convention.get("schema") in {

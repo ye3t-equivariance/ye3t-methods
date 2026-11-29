@@ -1167,6 +1167,7 @@ class CYFactorProductEvaluator:
         if native_entries and not use_direct_autograd:
             compiler_plan = symmetric_power_product_plan(
                 native_entries,
+                coordinate_convention="legacy_independent",
                 descriptor_count=descriptor_count,
                 channel_count=int(atomic_base.shape[1]),
                 carrier="ACE_density",

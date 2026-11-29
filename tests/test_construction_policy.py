@@ -11,6 +11,7 @@ from ye3t.core import _factorized_runtime_cpp as loader
 from ye3t_methods import Basis
 from ye3t_methods.ace import catalogue_selection, lammps_export
 from ye3t_methods.config import preset_config
+from ye3t_methods.atomistic.equivariant_calc import descriptor_sets
 
 
 pytestmark = pytest.mark.fast
@@ -44,7 +45,7 @@ def _basis(config):
                                                   ("cpp", "cpp"), ("python", "python")])
 def test_configured_ordinary_compiler_uses_concrete_backend(
         density_config, monkeypatch, requested, effective):
-    extension = SimpleNamespace(assemble_factorized_schedule_from_keys_cpp=lambda *args: None)
+    extension = SimpleNamespace(materialize_young_angular_recipe_cpp=lambda *args: None)
     probes = []
 
     def probe():
@@ -55,16 +56,18 @@ def test_configured_ordinary_compiler_uses_concrete_backend(
     monkeypatch.delenv("YE3T_FORCE_CPP_RUNTIME_JIT", raising=False)
     if requested is not None:
         density_config["runtime"]["construction"] = {"backend": requested}
-    actual_compile = lammps_export.compile_ordinary_scalar_catalogue
+    actual_compile = descriptor_sets.compile_ace_coordinate
     received = []
 
-    def check_request(source, **kwargs):
-        received.append(source["compiler"]["constructor_backend"])
+    def check_request(label, **kwargs):
+        from ye3t.couplings.construction_policy import resolve_construction_backend
+        backend = resolve_construction_backend(kwargs["constructor_backend"], family="mixed_young_angular")
+        received.append(backend)
         if effective == "cpp":
             raise RuntimeError("test constructor failure")
-        return actual_compile(source, **kwargs)
+        return actual_compile(label, **kwargs)
 
-    monkeypatch.setattr(lammps_export, "compile_ordinary_scalar_catalogue", check_request)
+    monkeypatch.setattr(descriptor_sets, "compile_ace_coordinate", check_request)
     basis = _basis(density_config)
     if requested is not None:
         assert basis.resolution.to_dict()["runtime"]["construction"] == {"backend": requested}

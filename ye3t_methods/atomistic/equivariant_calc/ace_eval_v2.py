@@ -160,9 +160,10 @@ class AtomicProductCollection:
     pass
 
 
-@recordclass(('descriptor_indices', 'schedule', 'block_specs', 'block_channel_indices', 'real_schedule'), frozen = True)
+@recordclass(('descriptor_indices', 'schedule', 'block_specs', 'block_channel_indices', 'real_schedule', 'component_indices'), frozen = True)
 class FactorizedDescriptorGroup:
     real_schedule = None
+    component_indices = None
     pass
 
 
@@ -434,6 +435,7 @@ def _complex_symmetric_power_product_plan(
     )
     return symmetric_power_product_plan(
         entries,
+        coordinate_convention="legacy_independent",
         descriptor_count=output_dimension,
         channel_count=input_dimension,
         carrier="ACE_density",
@@ -908,6 +910,126 @@ class ACECovariantEvaluator(torch.nn.Module):
             all_scalar=all((desc.L_R == 0 and desc.M_R == 0) for desc in descriptors),
         )
 
+    @torch.inference_mode(False)
+    def _bind_canonical_descriptor_plan(self, descriptors, *, index_of, channels):
+        """Bind supplied coefficient programs to physical channels without construction."""
+        from ye3t.core.couplings import FactorizedCoefficientSchedule, TorchFactorizedCoefficientSchedule
+        from ye3t.couplings import SymmetricPowerProductPlan
+        from ye3t.couplings.canonical_ace import _accept_factorized_coordinate
+
+        groups = []
+        bindings = {}
+        for index, desc in enumerate(descriptors):
+            payload = getattr(desc, "coefficient_plan", None)
+            if payload is None:
+                continue
+            if len({channel.mu0 for channel in desc.channels}) != 1:
+                raise ValueError("Supplied canonical descriptors require one central species mu0 across all factor channels.")
+            key = (id(payload), tuple(desc.channels), int(desc.L_R))
+            bindings.setdefault(key, []).append((index, desc))
+        for items in bindings.values():
+            _index, desc = items[0]
+            payload = _accept_factorized_coordinate(desc.coefficient_plan)
+            if (payload.get("schema") != "ye3t_canonical_ace_factorized_coordinate_v1"
+                    or payload.get("coordinate_convention") != "canonical_normalized_blocks_v1"
+                    or payload.get("local_copy_convention") != "young_branching_normalized_cg_paths_v1"
+                    or payload.get("magnetic_convention") != "complex_magnetic_unphased"
+                    or payload.get("term_semantics") != "same_input_block_monomials"
+                    or normalize_compact_label(payload["label"]) != desc.label
+                    or not payload.get("coefficient_identity") or desc.ms_combinations or desc.coeffs):
+                raise ValueError("Canonical factorized coefficient payload has incompatible label, conventions or rows.")
+            outer = FactorizedCoefficientSchedule.from_dict(payload["outer"])
+            components = tuple(range(-int(desc.L_R), int(desc.L_R)+1))
+            if (tuple(outer.component_M_R) != components or outer.basis_count != 1
+                    or outer.rank != desc.rank or int(outer.L_R) != int(desc.L_R)
+                    or desc.M_R not in components or len(payload["blocks"]) != outer.block_count):
+                raise ValueError("Canonical factorized coefficient payload has incomplete output axes.")
+            if any(item.label != desc.label or item.M_R not in components or item.ms_combinations or item.coeffs
+                   for _index, item in items):
+                raise ValueError("Canonical grouped descriptors disagree with their supplied coordinate axes.")
+            specs, block_indices, factors = [], [], []
+            for raw in payload["blocks"]:
+                spec = dict(raw)
+                positions = tuple(spec["factor_indices"])
+                if (not positions or len(positions) != int(spec["k_b"])
+                        or any(type(position) is not int or not 0 <= position < desc.rank for position in positions)):
+                    raise ValueError("Canonical coefficient block has invalid factor_indices.")
+                factors.extend(positions)
+                prototypes = tuple(_channel_m_zero(desc.channels[position]) for position in positions)
+                if len(set(prototypes)) != 1:
+                    raise ValueError("Canonical no-row blocks require the same physical channel for every repeated factor; use materialize_rows=True for mixed channel bindings.")
+                prototype = prototypes[0]
+                if int(prototype.l) != int(spec["l"]):
+                    raise ValueError("Canonical coefficient block angular input differs from its physical channel.")
+                plan = spec.pop("coefficient_plan")
+                if str(spec["kind"]) == "leaf":
+                    if plan is not None or len(positions) != 1 or int(spec["Lambda"]) != int(spec["l"]):
+                        raise ValueError("Canonical leaf coefficient block is not an identity.")
+                else:
+                    if plan is None:
+                        raise ValueError("Canonical repeated coefficient block lacks its supplied plan.")
+                    plan = SymmetricPowerProductPlan.from_dict(plan)
+                    if (plan.channel_count != 2*int(spec["l"])+1
+                            or plan.descriptor_count != 2*int(spec["Lambda"])+1):
+                        raise ValueError("Canonical repeated coefficient block has inconsistent axes.")
+                spec["coefficient_plan"] = plan
+                indices = _ensure_multiplet_channels(prototype, index_of, channels)
+                spec["_execution_reuse_key"] = (tuple(indices),
+                        str(spec["kind"]), int(spec["k_b"]), int(spec["l"]),
+                        int(spec["Lambda"]), int(spec.get("multiplicity_index", 0)),
+                        None if plan is None else str(plan.convention_hash))
+                specs.append(spec)
+                block_indices.append(indices)
+            if sorted(factors) != list(range(desc.rank)):
+                raise ValueError("Canonical coefficient blocks must cover every physical factor exactly once.")
+            schedule = outer.to_torch(dtype=torch.complex128)
+            schedule.coeffs.mul_(_coupled_real_phase(desc.label, L_R=desc.L_R, M_R=desc.M_R))
+            groups.append(FactorizedDescriptorGroup(
+                descriptor_indices=tuple(index for index, item in items), schedule=schedule, block_specs=(tuple(specs),),
+                block_channel_indices=(tuple(block_indices),),
+                component_indices=tuple(components.index(item.M_R) for index, item in items)))
+        buckets = {}
+        for group in groups:
+            schedule = group.schedule
+            buckets.setdefault((schedule.rank, schedule.block_count, schedule.L_R), []).append(group)
+        packed = []
+        for bucket in buckets.values():
+            if len(bucket) == 1:
+                packed.append(bucket[0])
+                continue
+            schedules = [group.schedule for group in bucket]
+            basis_offset = component_offset = term_offset = 0
+            component_labels, term_labels, term_components, offsets, selections = [], [], [], [], []
+            for group, schedule in zip(bucket, schedules):
+                component_labels.append(schedule.component_label_index + basis_offset)
+                term_labels.append(schedule.term_label_index + basis_offset)
+                term_components.append(schedule.term_component_index + component_offset)
+                offsets.append(schedule.component_offsets[1:] + term_offset)
+                selections.extend(int(index) + component_offset for index in group.component_indices)
+                basis_offset += int(schedule.basis_count)
+                component_offset += int(schedule.component_count)
+                term_offset += int(schedule.term_count)
+            schedule = TorchFactorizedCoefficientSchedule(
+                rank=schedules[0].rank, block_count=schedules[0].block_count, L_R=schedules[0].L_R,
+                basis_count=basis_offset, component_count=component_offset, term_count=term_offset,
+                max_block_m_dim=max(item.max_block_m_dim for item in schedules),
+                M_R_values=schedules[0].M_R_values,
+                component_label_index=torch.cat(component_labels),
+                component_M_R=torch.cat([item.component_M_R for item in schedules]),
+                component_offsets=torch.cat([schedules[0].component_offsets[:1], *offsets]),
+                term_component_index=torch.cat(term_components), term_label_index=torch.cat(term_labels),
+                block_m_indices=torch.cat([item.block_m_indices for item in schedules]),
+                block_L_by_label=torch.cat([item.block_L_by_label for item in schedules]),
+                coeffs=torch.cat([item.coeffs for item in schedules]))
+            packed.append(FactorizedDescriptorGroup(
+                descriptor_indices=tuple(index for group in bucket for index in group.descriptor_indices),
+                schedule=schedule,
+                block_specs=tuple(specs for group in bucket for specs in group.block_specs),
+                block_channel_indices=tuple(indices for group in bucket for indices in group.block_channel_indices),
+                component_indices=tuple(selections)))
+        return FactorizedDescriptorPlan(groups=tuple(packed), descriptor_count=len(descriptors),
+            all_scalar=all(desc.L_R == 0 and desc.M_R == 0 for desc in descriptors)) if groups else None
+
     def _compile_descriptors(
         self,
         descriptors,
@@ -926,7 +1048,14 @@ class ACECovariantEvaluator(torch.nn.Module):
             conventions = ", ".join(sorted(coordinate_conventions))
             raise ValueError(f"Incompatible ACE coordinate conventions ({conventions}). Evaluate the batches separately.")
         ordered = "canonical_normalized_blocks_v1" in coordinate_conventions
-        if ordered and _policy_forces_factorized(policy):
+        supplied = any(getattr(desc, "coefficient_plan", None) is not None for desc in descriptors)
+        if supplied and (explicit_rows or self.backend in {"openequivariance", "triton"}):
+            raise ValueError("Canonical no-row descriptors require the supplied Torch factorized path; use materialize_rows=True for explicit rows or unsupported native APIs.")
+        if supplied and (not ordered or any(getattr(desc, "coefficient_plan", None) is None for desc in descriptors)):
+            raise ValueError("Canonical no-row and ordered-row descriptors must be evaluated in separate batches.")
+        if supplied and _policy_disables_factorized(policy):
+            raise ValueError("Canonical no-row descriptors require factorized execution; use materialize_rows=True when disabling it.")
+        if ordered and not supplied and _policy_forces_factorized(policy):
             raise ValueError("Canonical ordered ACE coordinates require evaluation of the supplied rows.")
         direct_disabled = bool(explicit_rows) or ordered or _direct_symmetric_power_disabled()
         factorized_disabled = bool(explicit_rows) or ordered or _factorized_descriptor_disabled()
@@ -956,6 +1085,7 @@ class ACECovariantEvaluator(torch.nn.Module):
                     (float(complex(value).real), float(complex(value).imag))
                     for value in desc.coeffs
                 ),
+                (id(desc.coefficient_plan), desc.coefficient_plan.get("coefficient_identity")) if getattr(desc, "coefficient_plan", None) is not None else None,
             )
             for desc in descriptors
         )
@@ -987,6 +1117,9 @@ class ACECovariantEvaluator(torch.nn.Module):
                 channels=expanded,
             )
         factorized_plan = None
+        if supplied:
+            factorized_plan = self._bind_canonical_descriptor_plan(
+                tuple(descriptors), index_of=index_of, channels=expanded)
         if (
             not _policy_disables_factorized(policy)
             and not factorized_disabled
@@ -1093,9 +1226,13 @@ class ACECovariantEvaluator(torch.nn.Module):
             )
         if compiled.factorized_plan is not None:
             for group in compiled.factorized_plan.groups:
-                sym_power_metadata.extend(
-                    ace_real_symmetric_power_metadata_for_block_specs(group.block_specs)
-                )
+                if group.component_indices is not None:
+                    sym_power_metadata.append({"sym_power_backend": "supplied_canonical_monomial_plan",
+                        "sym_power_normalization": "young_branching_normalized_cg_paths_v1"})
+                else:
+                    sym_power_metadata.extend(
+                        ace_real_symmetric_power_metadata_for_block_specs(group.block_specs)
+                    )
         sym_power_backends = sorted(
             set(str(row.get("sym_power_backend", "none")) for row in sym_power_metadata)
         )
@@ -1446,7 +1583,8 @@ class ACECovariantEvaluator(torch.nn.Module):
         index_key = (tuple(int(idx) for idx in indices), str(atomic_base.device))
         index_tensor = _CHANNEL_INDEX_TENSOR_CACHE.get(index_key)
         if index_tensor is None:
-            index_tensor = torch.tensor(index_key[0], dtype=torch.long, device=atomic_base.device)
+            with torch.inference_mode(False):
+                index_tensor = torch.tensor(index_key[0], dtype=torch.long, device=atomic_base.device)
             _CHANNEL_INDEX_TENSOR_CACHE[index_key] = index_tensor
         values = atomic_base.index_select(1, index_tensor)
         if self.site_basis.cfg.spherical_backend == "real":
@@ -1462,7 +1600,8 @@ class ACECovariantEvaluator(torch.nn.Module):
         index_key = (tuple(int(idx) for idx in indices), str(atomic_base.device), "real")
         index_tensor = _CHANNEL_INDEX_TENSOR_CACHE.get(index_key)
         if index_tensor is None:
-            index_tensor = torch.tensor(index_key[0], dtype=torch.long, device=atomic_base.device)
+            with torch.inference_mode(False):
+                index_tensor = torch.tensor(index_key[0], dtype=torch.long, device=atomic_base.device)
             _CHANNEL_INDEX_TENSOR_CACHE[index_key] = index_tensor
         return atomic_base.index_select(1, index_tensor).real
 
@@ -1478,6 +1617,10 @@ class ACECovariantEvaluator(torch.nn.Module):
         if str(spec["kind"]) == "leaf":
             x = self._channel_multiplet_from_indices(atomic_base, indices, L=input_L)
             return x
+        if spec.get("coefficient_plan") is not None:
+            x = self._channel_multiplet_from_indices(atomic_base, indices, L=input_L)
+            return symmetric_power_product_plan_contraction(
+                x, spec["coefficient_plan"], backend="auto")
         if (
             self.site_basis.cfg.spherical_backend == "real"
             and is_native_real_l1_even_scalar_symmetric_power(
@@ -1552,6 +1695,7 @@ class ACECovariantEvaluator(torch.nn.Module):
             else "atomic_product_backend:factorized_block_schedule_auto"
         )
         self._last_backend_counts[backend_key] = self._last_backend_counts.get(backend_key, 0) + int(plan.active_descriptor_count)
+        canonical_values = {}
         for group in plan.groups:
             schedule = group.schedule.to(device=atomic_base.device, dtype=atomic_base.dtype)
             block_values = torch.zeros(
@@ -1566,11 +1710,13 @@ class ACECovariantEvaluator(torch.nn.Module):
             )
             for label_index, (block_specs, block_indices) in enumerate(zip(group.block_specs, group.block_channel_indices)):
                 for block_index, (spec, indices) in enumerate(zip(block_specs, block_indices)):
-                    value = self._block_value_for_factorized_descriptor(
-                        atomic_base,
-                        spec=spec,
-                        indices=indices,
-                    )
+                    reuse_key = spec.get("_execution_reuse_key") if group.component_indices is not None else None
+                    value = canonical_values.get(reuse_key) if reuse_key is not None else None
+                    if value is None:
+                        value = self._block_value_for_factorized_descriptor(
+                            atomic_base, spec=spec, indices=indices)
+                        if reuse_key is not None:
+                            canonical_values[reuse_key] = value
                     width = int(value.shape[-1])
                     block_values[:, int(label_index), int(block_index), :width] = value
             grouped_out = evaluate_factorized_schedule_torch(
@@ -1578,6 +1724,8 @@ class ACECovariantEvaluator(torch.nn.Module):
                 schedule,
                 backend=runtime_backend,
             )
+            if group.component_indices is not None:
+                grouped_out = grouped_out[:, list(group.component_indices)]
             descriptor_indices = torch.tensor(group.descriptor_indices, dtype=torch.long, device=atomic_base.device)
             out.index_copy_(1, descriptor_indices, grouped_out)
         if real_if_scalar and plan.all_scalar:
@@ -1681,6 +1829,8 @@ class ACECovariantEvaluator(torch.nn.Module):
         source_index,
         projection,
     ):
+        if any(group.component_indices is not None for group in plan.groups):
+            raise ValueError("Projected no-row canonical execution requires derivative binding integration; use materialize_rows=True.")
         if (
             _ace_env_flag("PROJECTED_EXACT_CUSTOM_BACKWARD", False)
             and (atomic_base.requires_grad or projection.requires_grad)

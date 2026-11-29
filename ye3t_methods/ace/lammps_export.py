@@ -768,6 +768,7 @@ def _compile_block_candidate(
     plan_identity = f"{feature_id}_c{central_type}_f{function_index}"
     plan = execution_plan_from_repeated_angular_blocks(
         plan_blocks,
+        coordinate_convention="legacy_independent",
         id_prefix=plan_identity,
         parent_partition=(int(function.rank),),
         target_L=0,

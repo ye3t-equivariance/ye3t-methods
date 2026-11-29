@@ -20,11 +20,16 @@ def test_explicit_row_cache_isolated_from_default_and_rejects_required_schedule(
     assert len(labels) == 1 and labels[0].basis_key == ("sym", 0, 0)
     type_map = {"Ni": 0}
     cutoff = 3.5
+    # Exercise historical direct-kernel caching; canonical execution has separate tests.
     descriptor = YE3TDescriptors.ace({
         "elements": ["Ni"], "type_map": type_map, "cutoff": cutoff,
         "ranks": [2], "nmax": [1], "lmax": [1], "lmin": [0],
         "L_R": 0, "M_R_values": [0], "basis_type": "no_charge",
         "k_o_max": 0, "k_max": [0], "manual_labels": labels,
+        "settings": {"ranks": [2], "basis_type": "no_charge", "elems": ["Ni"],
+                     "nmax": [1], "lmax": [1], "lmin": [0], "L_R": 0,
+                     "M_R_values": [0], "k_o_max": 0, "k_max": [0], "aux_lmax": 0,
+                     "coordinate_convention": "legacy_independent"},
         "max_variants_per_label": 1, "use_descriptor_cache": False,
         "site_basis": {"mode": "explicit", "rc": [cutoff], "lmbda": [0.25]},
         "backend": "pytorch",

@@ -58,8 +58,8 @@ def test_configured_ordinary_density_cache_replay_and_policy(tmp_path, monkeypat
     assert {label["N"] for label in labels} == {1, 2, 3, 4}
     assert any(any(label["input_angular_momenta"]) for label in labels)
     expected = cold.create(atoms)
-    # Compiler-owned explicit labels are already stored in the application.
-    assert list(directory.glob("artifacts/ordinary_scalar_application/*.json"))
+    # Canonical labels and supplied coefficient plans live in descriptor artifacts.
+    assert not list(directory.glob("artifacts/ordinary_scalar_application/*.json"))
     assert list(directory.glob("artifacts/ace_descriptor_artifacts/*.json"))
     assert list(directory.glob("arrays/*.npz"))
     assert not list(directory.rglob("*.pkl"))

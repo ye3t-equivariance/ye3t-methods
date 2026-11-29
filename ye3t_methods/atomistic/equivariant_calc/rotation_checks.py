@@ -98,6 +98,7 @@ def _default_settings_from_labels(
         k_max.append(0)
     M_R_values = tuple(range(-L_R, L_R + 1))
     return DescriptorGenerationSettings(
+        coordinate_convention="legacy_independent",
         ranks=ranks,
         basis_type=basis_type,
         elems=tuple(elems),

@@ -154,8 +154,11 @@ def test_density_l3_rank_one_magnetic_phase_matches_scipy_harmonics():
 
 
 @pytest.mark.parametrize("rank,L", [(1, 1), (2, 2), (1, 3)])
-def test_density_full_m_shared_coefficient_fit(rank, L, tmp_path, monkeypatch):
+@pytest.mark.parametrize("canonical", [False, True])
+def test_density_full_m_shared_coefficient_fit(rank, L, canonical, tmp_path, monkeypatch):
     basis = _density_basis(rank, L)
+    if not canonical:
+        basis._materialize_density_multiplets(basis._resolved["components"][0])
     frames = []
     beta = np.linspace(.2, .7, len(basis.labels))
     for shift in (.0, .08, -.06):
@@ -179,7 +182,10 @@ def test_density_full_m_shared_coefficient_fit(rank, L, tmp_path, monkeypatch):
     saved = model.write(tmp_path / "density.ye3t.json")
     payload = json.loads(saved.read_text())
     plan = payload["native_property_plan"]
-    assert payload["schema"] == "ye3t_methods_density_full_m_per_atom_v2"
+    assert payload["schema"] == ("ye3t_methods_density_full_m_per_atom_v3" if canonical else
+                                 "ye3t_methods_density_full_m_per_atom_v2")
+    assert payload["compiled_density"]["schema"] == ("ye3t_density_full_m_compiler_v2" if canonical else
+                                                     "ye3t_density_full_m_compiler_v1")
     assert plan["compiler_hash"] == payload["compiler_hash"]
     assert plan["coefficient_sha256"] == payload["compiled_density"]["coefficient_sha256"]
     assert plan["selected_coordinate_ids"] == payload["selected_coordinate_ids"]
@@ -197,10 +203,14 @@ def test_density_full_m_shared_coefficient_fit(rank, L, tmp_path, monkeypatch):
         allow_nan=False).encode()).hexdigest()
     legacy_path = tmp_path / "density_v1.ye3t.json"
     legacy_path.write_text(json.dumps(legacy))
-    legacy_model = LinearModel.read(legacy_path)
-    np.testing.assert_allclose(legacy_model.predict(frames[0])["mean_real_tesseral"],
-                               restored.predict(frames[0])["mean_real_tesseral"],
-                               atol=1e-12, rtol=1e-12)
+    if canonical:
+        with pytest.raises(ValueError):
+            LinearModel.read(legacy_path)
+    else:
+        legacy_model = LinearModel.read(legacy_path)
+        np.testing.assert_allclose(legacy_model.predict(frames[0])["mean_real_tesseral"],
+                                   restored.predict(frames[0])["mean_real_tesseral"],
+                                   atol=1e-12, rtol=1e-12)
     changed = json.loads(saved.read_text())
     changed_plan = changed["native_property_plan"]
     changed_plan["source"]["pair_cutoffs_A"]["Ni-Ni"] *= .9
@@ -421,8 +431,10 @@ def test_density_full_m_ard_covariance_reloads_in_compiler_columns(L, tmp_path):
                                    atol=2e-9, rtol=2e-9)
 
 
-def test_density_full_m_archive_rejects_changed_coefficients_and_axes(tmp_path):
+def test_density_full_m_legacy_reference_archive_rejects_changed_coefficients_and_axes(tmp_path):
+    """Explicit historical rows retain byte-integrity and covariance checks."""
     basis = _density_basis(1, 1)
+    basis._materialize_density_multiplets(basis._resolved["components"][0])
     atoms = Atoms("Ni2", positions=[[0, 0, 0], [.8, .2, .1]])
     atoms.new_array("target", basis.create(atoms)[:, 0, :])
     source = basis._construction

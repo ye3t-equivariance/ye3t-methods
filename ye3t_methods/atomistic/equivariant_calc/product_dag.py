@@ -170,7 +170,18 @@ product_expansion_schedule_from_compiled_cached = product_dag_from_compiled_cach
 
 
 def product_dag_coefficients_are_real(dag, *, tol = 1.0e-14):
-    return all(abs(complex(term.coeff).imag) <= float(tol) for term in dag.output_terms)
+    key = ("coefficients_are_real", float(tol))
+    cached = dag._tensor_schedule_cache.get(key)
+    if cached is None:
+        cached = all(abs(complex(term.coeff).imag) <= float(tol) for term in dag.output_terms)
+        dag._tensor_schedule_cache[key] = cached
+    return cached
+
+
+def _product_dag_work_dtype(atomic_base, dag):
+    if not torch.is_complex(atomic_base) and not product_dag_coefficients_are_real(dag):
+        return torch.complex128 if atomic_base.dtype == torch.float64 else torch.complex64
+    return atomic_base.dtype
 
 
 def _tensor_schedule(dag, *, device, dtype):
@@ -885,19 +896,40 @@ def evaluate_product_dag(atomic_base, dag):
         node_values.append(node_values[node.left] * node_values[node.right])
     values = torch.stack(node_values, dim=1)
 
+    work_dtype = _product_dag_work_dtype(atomic_base, dag)
     descriptor_values = torch.zeros(
         (n_atoms, dag.descriptor_count),
-        dtype=atomic_base.dtype,
+        dtype=work_dtype,
         device=atomic_base.device,
     )
     if dag.output_terms:
-        schedule = _tensor_schedule(dag, device=atomic_base.device, dtype=atomic_base.dtype)
+        schedule = _tensor_schedule(dag, device=atomic_base.device, dtype=work_dtype)
         term_values = (
             values.index_select(1, schedule.output_node_indices)
             * schedule.output_coeffs.unsqueeze(0)
         )
         descriptor_values.index_add_(1, schedule.output_descriptor_indices, term_values)
     return ProductDAGValues(all_node_values=values, descriptor_values=descriptor_values)
+
+
+def _reverse_product_dag_root_adjoint(omega, values, dag):
+    """Apply the same product rule without mutating tensors saved for backward."""
+    if torch.is_grad_enabled() and (omega.requires_grad or values.requires_grad):
+        # Different columns of omega share a version counter. Replacing tensor
+        # references keeps each multiplication's saved adjoint unchanged.
+        adjoints = list(omega.unbind(dim=1))
+        for offset in range(len(dag.nodes)-1, -1, -1):
+            node = dag.nodes[offset]
+            node_adjoint = adjoints[dag.n_roots+offset]
+            adjoints[node.left] = adjoints[node.left] + node_adjoint*values[:, node.right]
+            adjoints[node.right] = adjoints[node.right] + node_adjoint*values[:, node.left]
+        return torch.stack(adjoints[:dag.n_roots], dim=1) if dag.n_roots else omega[:, :0]
+    for offset in range(len(dag.nodes)-1, -1, -1):
+        node = dag.nodes[offset]
+        node_adjoint = omega[:, dag.n_roots+offset]
+        omega[:, node.left] += node_adjoint*values[:, node.right]
+        omega[:, node.right] += node_adjoint*values[:, node.left]
+    return omega[:, :dag.n_roots]
 
 
 def evaluate_product_dag_linear_form(atomic_base, dag, descriptor_weight):
@@ -908,7 +940,10 @@ def evaluate_product_dag_linear_form(atomic_base, dag, descriptor_weight):
     if atomic_base.shape[1] < dag.n_roots:
         raise ValueError("atomic_base does not contain all ProductDAG root channels")
     n_atoms = int(atomic_base.shape[0])
-    weights = torch.as_tensor(descriptor_weight, dtype=atomic_base.dtype, device=atomic_base.device)
+    work_dtype = _product_dag_work_dtype(atomic_base, dag)
+    if not work_dtype.is_complex and torch.is_complex(torch.as_tensor(descriptor_weight)):
+        work_dtype = torch.complex128 if work_dtype == torch.float64 else torch.complex64
+    weights = torch.as_tensor(descriptor_weight, dtype=work_dtype, device=atomic_base.device)
     if weights.ndim == 1:
         weights = weights.reshape(1, dag.descriptor_count).expand(n_atoms, dag.descriptor_count)
     if tuple(weights.shape) != (n_atoms, dag.descriptor_count):
@@ -917,10 +952,10 @@ def evaluate_product_dag_linear_form(atomic_base, dag, descriptor_weight):
     for node in dag.nodes:
         node_values.append(node_values[node.left] * node_values[node.right])
     values = torch.stack(node_values, dim=1)
-    site_linear = torch.zeros((n_atoms,), dtype=atomic_base.dtype, device=atomic_base.device)
-    omega = torch.zeros_like(values)
+    site_linear = torch.zeros((n_atoms,), dtype=work_dtype, device=atomic_base.device)
+    omega = torch.zeros_like(values, dtype=work_dtype)
     if dag.output_terms:
-        schedule = _tensor_schedule(dag, device=atomic_base.device, dtype=atomic_base.dtype)
+        schedule = _tensor_schedule(dag, device=atomic_base.device, dtype=work_dtype)
         term_weight = weights.index_select(1, schedule.output_descriptor_indices)
         term_coeff = schedule.output_coeffs.unsqueeze(0)
         term_linear = term_weight * term_coeff
@@ -928,13 +963,7 @@ def evaluate_product_dag_linear_form(atomic_base, dag, descriptor_weight):
         site_linear = site_linear + term_values.sum(dim=1)
         omega.index_add_(1, schedule.output_node_indices, term_linear)
 
-    for offset in range(len(dag.nodes) - 1, -1, -1):
-        node_index = dag.n_roots + offset
-        node = dag.nodes[offset]
-        node_omega = omega[:, node_index]
-        omega[:, node.left] += node_omega * values[:, node.right]
-        omega[:, node.right] += node_omega * values[:, node.left]
-    return site_linear, omega[:, :dag.n_roots]
+    return site_linear, _reverse_product_dag_root_adjoint(omega, values, dag)
 
 
 def reverse_product_dag_adjoint_reference(output_adjoint, dag_values, dag):
@@ -942,22 +971,17 @@ def reverse_product_dag_adjoint_reference(output_adjoint, dag_values, dag):
         raise ValueError("output_adjoint must have shape [n_atoms, n_descriptors]")
     if output_adjoint.shape != dag_values.descriptor_values.shape:
         raise ValueError("output_adjoint shape must match descriptor_values shape")
-    omega = torch.zeros_like(dag_values.all_node_values)
+    work_dtype = torch.promote_types(dag_values.descriptor_values.dtype, output_adjoint.dtype)
+    omega = torch.zeros_like(dag_values.all_node_values, dtype=work_dtype)
     if dag.output_terms:
-        schedule = _tensor_schedule(dag, device=output_adjoint.device, dtype=output_adjoint.dtype)
+        schedule = _tensor_schedule(dag, device=output_adjoint.device, dtype=work_dtype)
         term_omega = (
             output_adjoint.index_select(1, schedule.output_descriptor_indices)
             * schedule.output_coeffs.unsqueeze(0)
         )
         omega.index_add_(1, schedule.output_node_indices, term_omega)
 
-    for offset in range(len(dag.nodes) - 1, -1, -1):
-        node_index = dag.n_roots + offset
-        node = dag.nodes[offset]
-        node_omega = omega[:, node_index]
-        omega[:, node.left] += node_omega * dag_values.all_node_values[:, node.right]
-        omega[:, node.right] += node_omega * dag_values.all_node_values[:, node.left]
-    return omega[:, :dag.n_roots]
+    return _reverse_product_dag_root_adjoint(omega, dag_values.all_node_values, dag)
 
 
 def reverse_product_dag_adjoint(output_adjoint, dag_values, dag):

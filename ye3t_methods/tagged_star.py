@@ -365,7 +365,22 @@ def read_model(payload):
     construction = payload["construction"]
     for catalogue in payload["compiled"]["catalogues"]:
         validate_tagged_cauchy_carriers(catalogue["compiled"])
-    basis = Basis.from_config(construction["basis"],
+    versions = set()
+    for catalogue in payload["compiled"]["catalogues"]:
+        request = catalogue["compiled"]["request"]
+        versions.add(request.get("catalogue", request).get("angular_basis_backend", "normalized_cg_paths_v1"))
+    if len(versions) != 1:
+        raise ValueError("Saved V5 catalogues must use one matching outer-tree convention.")
+    version, = versions
+    from copy import deepcopy
+    basis_config = deepcopy(construction["basis"])
+    for component in basis_config.get("components", {"main": basis_config}).values():
+        if component.get("tensor_product", {}).get("tag_realization") is not None:
+            settings = component.setdefault("catalogue", {})
+            if settings.get("angular_basis_backend", version) != version:
+                raise ValueError("Saved V5 configuration and embedded coefficient tree conventions differ.")
+            settings["angular_basis_backend"] = version
+    basis = Basis.from_config(basis_config,
         representation=YE3TRepresentation.from_config(construction["representation"]),
         runtime=construction["runtime"])
     basis._tagged_star_compiled = payload["compiled"]

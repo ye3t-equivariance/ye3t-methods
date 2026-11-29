@@ -27,9 +27,11 @@ class SymmetricPowerFeatureSpec:
         }
 
 
-@recordclass(('input_L', 'power', 'output_Ls', 'multiplicities', 'term_counts', 'optimization_policy'), frozen = True)
+@recordclass(('input_L', 'power', 'output_Ls', 'multiplicities', 'term_counts', 'optimization_policy', 'coordinate_convention'), frozen = True)
 class SymmetricPowerRuntimeSchedule:
     """Device/dtype agnostic runtime schedule for one collapsed repeated block."""
+
+    coordinate_convention = "legacy_orthogonal"
 
     def as_dict(self):
         return {
@@ -39,6 +41,7 @@ class SymmetricPowerRuntimeSchedule:
             "multiplicities": tuple(int(value) for value in self.multiplicities),
             "term_counts": tuple(int(value) for value in self.term_counts),
             "optimization_policy": str(self.optimization_policy),
+            "coordinate_convention": getattr(self, "coordinate_convention", "legacy_orthogonal"),
             "schedule_kind": "symmetric_power_native_repeated_block",
         }
 
@@ -46,6 +49,7 @@ class SymmetricPowerRuntimeSchedule:
 _RUNTIME_SCHEDULE_CACHE = {}
 
 
+@torch.inference_mode(False)
 def build_symmetric_power_runtime_schedule(
     *,
     input_L,
@@ -53,17 +57,20 @@ def build_symmetric_power_runtime_schedule(
     output_Ls = None,
     optimization_policy = "auto",
     include_term_counts = True,
+    coordinate_convention = "canonical_normalized_blocks_v1",
 ):
     """Build a cached collapsed symmetric-power runtime schedule.
 
     The schedule describes ``Sym^power(V_input_L)`` outputs without expanding
-    repeated leaves into generic heterogeneous pair products. It stores only
-    static metadata; device-local monomial/count tables are still cached by
-    ``ye3t.runtime.symmetric_power`` when the schedule is evaluated.
+    repeated leaves into generic heterogeneous pair products. Preparation warms
+    the shared CPU coefficient tables and stores static metadata; device-local
+    numerical tables remain owned by ``ye3t.runtime.symmetric_power``.
     """
 
     input_L = int(input_L)
     power = int(power)
+    if coordinate_convention not in {"canonical_normalized_blocks_v1", "legacy_orthogonal"}:
+        raise ValueError("Unknown symmetric-power coordinate_convention.")
     if output_Ls is None:
         outputs = tuple(int(L) for L in allowed_symmetric_power_outputs(power, input_L))
     else:
@@ -72,7 +79,7 @@ def build_symmetric_power_runtime_schedule(
         invalid = tuple(L for L in outputs if int(L) not in allowed and int(L) != power * input_L)
         if invalid:
             raise ValueError(f"Invalid Sym^{power}(V_{input_L}) output irreps: {invalid}.")
-    key = (input_L, power, outputs, str(optimization_policy), bool(include_term_counts))
+    key = (input_L, power, outputs, str(optimization_policy), bool(include_term_counts), str(coordinate_convention))
     cached = _RUNTIME_SCHEDULE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -80,11 +87,10 @@ def build_symmetric_power_runtime_schedule(
         int(symmetric_power_output_multiplicity(power, input_L, output_L))
         for output_L in outputs
     )
+    tables = tuple(symmetric_power_monomial_table(power, input_L, output_L,
+        coordinate_convention=coordinate_convention) for output_L in outputs)
     if include_term_counts:
-        term_counts = tuple(
-            int(symmetric_power_monomial_table(power, input_L, output_L).term_count)
-            for output_L in outputs
-        )
+        term_counts = tuple(int(table.term_count) for table in tables)
     else:
         term_counts = tuple(0 for _ in outputs)
     schedule = SymmetricPowerRuntimeSchedule(
@@ -94,7 +100,9 @@ def build_symmetric_power_runtime_schedule(
         multiplicities=multiplicities,
         term_counts=term_counts,
         optimization_policy=str(optimization_policy),
+        coordinate_convention=str(coordinate_convention),
     )
+    object.__setattr__(schedule, "_monomial_tables", tables)
     _RUNTIME_SCHEDULE_CACHE[key] = schedule
     return schedule
 
@@ -109,6 +117,8 @@ def evaluate_symmetric_power_runtime_schedule(x, schedule, *, optimization_polic
         int(schedule.input_L),
         schedule.output_Ls,
         optimization_policy=policy,
+        coordinate_convention=getattr(schedule, "coordinate_convention", "legacy_orthogonal"),
+        monomial_tables=getattr(schedule, "_monomial_tables", None),
     )
 
 
@@ -121,15 +131,23 @@ def compact_symmetric_square(x, backend="auto"):
 class SymmetricPowerFeatureProjector(torch.nn.Module):
     """Autograd-compatible repeated-block symmetric-power feature projector."""
 
-    def __init__(self, specs, *, optimization_policy = "auto"):
+    @torch.inference_mode(False)
+    def __init__(self, specs, *, optimization_policy = "auto",
+                 coordinate_convention = "canonical_normalized_blocks_v1"):
         super().__init__()
         self.specs = tuple(specs)
         self.optimization_policy = str(optimization_policy)
+        if coordinate_convention not in {"canonical_normalized_blocks_v1", "legacy_orthogonal"}:
+            raise ValueError("Unknown symmetric-power coordinate_convention.")
+        self.coordinate_convention = str(coordinate_convention)
+        self._monomial_tables = tuple(
+            symmetric_power_monomial_table(int(spec.power), int(spec.input_L), int(spec.output_L),
+                coordinate_convention=self.coordinate_convention) for spec in self.specs)
 
     def forward(self, features_by_L, *, optimization_policy = None):
         policy = self.optimization_policy if optimization_policy is None else str(optimization_policy)
         outputs = []
-        for spec in self.specs:
+        for index, spec in enumerate(self.specs):
             x = features_by_L[int(spec.input_L)]
             value = symmetric_power_real_tesseral(
                 x,
@@ -137,6 +155,8 @@ class SymmetricPowerFeatureProjector(torch.nn.Module):
                 int(spec.input_L),
                 int(spec.output_L),
                 optimization_policy=policy,
+                coordinate_convention=getattr(self, "coordinate_convention", "legacy_orthogonal"),
+                monomial_table=(None if not hasattr(self, "_monomial_tables") else self._monomial_tables[index]),
             )
             outputs.append(value.reshape(value.shape[0], -1))
         if not outputs:
@@ -147,12 +167,14 @@ class SymmetricPowerFeatureProjector(torch.nn.Module):
     def feature_dim(self):
         dim = 0
         for spec in self.specs:
-            dim += 2 * int(spec.output_L) + 1
+            dim += symmetric_power_output_multiplicity(
+                int(spec.power), int(spec.input_L), int(spec.output_L)) * (2 * int(spec.output_L) + 1)
         return int(dim)
 
     def as_dict(self):
         return {
             "optimization_policy": str(self.optimization_policy),
+            "coordinate_convention": getattr(self, "coordinate_convention", "legacy_orthogonal"),
             "feature_dim": self.feature_dim(),
             "specs": [spec.as_dict() for spec in self.specs],
         }
@@ -190,6 +212,7 @@ def build_symmetric_power_feature_projector(
     output_selector = "max",
     max_groups = 1,
     optimization_policy = "auto",
+    coordinate_convention = "canonical_normalized_blocks_v1",
 ):
     """Build an optional symmetric-power feature projector from a schedule summary."""
     return SymmetricPowerFeatureProjector(
@@ -199,6 +222,7 @@ def build_symmetric_power_feature_projector(
             max_groups=max_groups,
         ),
         optimization_policy=optimization_policy,
+        coordinate_convention=coordinate_convention,
     )
 
 

@@ -1424,10 +1424,11 @@ class _PlainChannelGroup:
         key = str(device)
         cached = self._tensor_cache.get(key)
         if cached is None:
-            cached = _ChannelIndexTensors(
-                indices=torch.tensor(self.channel_indices, dtype=torch.long, device=device),
-                m_positions=torch.tensor(self.m_positions, dtype=torch.long, device=device),
-            )
+            with torch.inference_mode(False):
+                cached = _ChannelIndexTensors(
+                    indices=torch.tensor(self.channel_indices, dtype=torch.long, device=device),
+                    m_positions=torch.tensor(self.m_positions, dtype=torch.long, device=device),
+                )
             self._tensor_cache[key] = cached
         return cached
 
@@ -2685,7 +2686,8 @@ class SiteBasisV2(torch.nn.Module):
             scale = math.sqrt(4.0 * math.pi) if normalization == "pace_y00_one" else 1.0
             if self._factor_normalization_enabled():
                 scale *= math.sqrt(4.0 * math.pi / float(2 * int(l) + 1))
-            cached = torch.as_tensor(scale, dtype=dtype, device=device)
+            with torch.inference_mode(False):
+                cached = torch.as_tensor(scale, dtype=dtype, device=device)
             self._factor_scale_cache[key] = cached
         return cached
 
@@ -2729,7 +2731,8 @@ class SiteBasisV2(torch.nn.Module):
             max_abs = float(max_abs)
             if not math.isfinite(max_abs) or max_abs <= 0.0:
                 raise ValueError(f"radial_provider.max_abs must return a positive finite value; got {max_abs!r}")
-            cached = torch.as_tensor(1.0 / max_abs, dtype=dtype, device=device)
+            with torch.inference_mode(False):
+                cached = torch.as_tensor(1.0 / max_abs, dtype=dtype, device=device)
             self._factor_scale_cache[key] = cached
         return cached
 

@@ -118,6 +118,7 @@ class BasisResolution(namedtuple("BasisResolutionFields", "payload_json sha256")
 
     @property
     def capability_report(self):
+        """Frozen resolution capabilities; Basis.resolved reports current readiness."""
         return self.to_dict()["capability_report"]
 
     def __repr__(self):
@@ -125,7 +126,7 @@ class BasisResolution(namedtuple("BasisResolutionFields", "payload_json sha256")
         names = tuple(row["name"] for row in payload["components"])
         return (f"BasisResolution(sha256={self.sha256}, components={names}, "
                 f"warnings={len(payload['warnings'])}, "
-                f"create_available={payload['capability_report']['basis_create_available']})")
+                f"snapshot_create_available={payload['capability_report']['basis_create_available']})")
 
     __str__ = __repr__
 
@@ -334,7 +335,13 @@ def _component(name, raw, representation, chemical_channels, species, radial, *,
     _keys(catalogue, {"ranks", "nmax_per_rank", "lmax_per_rank",
                       "source_block_partitions_by_rank", "angular_patterns_by_rank",
                       "selection", "chemical_patterns_by_rank", "explicit_labels",
-                      "generated_ranks", "l_mean_max_per_rank", "role_block_partitions_by_rank"}, f"{name}.catalogue")
+                      "generated_ranks", "l_mean_max_per_rank", "role_block_partitions_by_rank",
+                      "angular_basis_backend"}, f"{name}.catalogue")
+    if realization is not None or "angular_basis_backend" in catalogue:
+        backend = catalogue.get("angular_basis_backend", "normalized_cg_paths_v2")
+        if realization is None or backend not in {"normalized_cg_paths_v1", "normalized_cg_paths_v2"}:
+            raise ValueError("catalogue.angular_basis_backend requires explicit tag_realization and normalized_cg_paths_v1 or normalized_cg_paths_v2.")
+        source_settings["angular_basis_backend"] = backend
     ranks, lmax = _catalogue_limits(catalogue, representation, f"{name}.catalogue")
     mean_limits = None
     if "l_mean_max_per_rank" in catalogue:
@@ -591,7 +598,21 @@ def resolve_basis_config(config, representation, runtime, *,
     Outputs: Frozen BasisResolution with source and capability records.
     Does not: Create descriptor labels, coupling coefficients, or evaluators.
     """
+    construction = runtime.get("construction", {})
+    _keys(construction, {"backend", "coefficient_layout"}, "runtime.construction")
+    coefficient_layout = construction.get("coefficient_layout", "auto")
+    if (not isinstance(coefficient_layout, str)
+            or coefficient_layout not in {"auto", "factorized", "expanded"}):
+        raise ValueError("runtime.construction.coefficient_layout must be auto, factorized, or expanded.")
+    if "coefficient_layout" in construction and coefficient_layout == "auto":
+        # Explicit auto has the same meaning and saved resolution as omission.
+        runtime = deepcopy(runtime)
+        runtime["construction"].pop("coefficient_layout")
+        if not runtime["construction"]:
+            runtime.pop("construction")
     if uses_compiler_scalar_config(config):
+        if coefficient_layout != "auto":
+            raise ValueError("Shell density coefficient_layout overrides are not integrated; use coefficient_layout='auto'.")
         from .shell_linear import resolve_shell_basis
         return resolve_shell_basis(config, representation, runtime)
     if not isinstance(representation, YE3TRepresentation):
@@ -599,6 +620,8 @@ def resolve_basis_config(config, representation, runtime, *,
     if (isinstance(config, Mapping)
             and isinstance(config.get("tensor_product"), Mapping)
             and config["tensor_product"].get("kind") == "explicit_phi"):
+        if coefficient_layout != "auto":
+            raise ValueError("Ordered Phi coefficient_layout overrides are not integrated; use coefficient_layout='auto'.")
         return _resolve_ordered_phi_star_config(config, representation, runtime)
     _keys(config, {"single_factors", "components", "tensor_product", "catalogue"}, "basis")
     factors = config["single_factors"]
@@ -660,10 +683,16 @@ def resolve_basis_config(config, representation, runtime, *,
     _keys(runtime, {"evaluator", "neighbors", "cache", "dtype", "device", "resource_limits",
                     "construction"}, "runtime")
     construction = runtime.get("construction", {})
-    _keys(construction, {"backend"}, "runtime.construction")
+    _keys(construction, {"backend", "coefficient_layout"}, "runtime.construction")
     constructor_backend = construction.get("backend", "auto")
     if not isinstance(constructor_backend, str) or constructor_backend not in CONSTRUCTION_BACKENDS:
         raise ValueError("runtime.construction.backend must be auto, cpp, or python.")
+    if coefficient_layout != "auto":
+        if (len(components) != 1 or components[0]["kind"] != "density"
+                or components[0]["radial_family"] != "pace_chebexp_cos"):
+            raise ValueError("coefficient_layout overrides currently support one ordinary PACE density component; use coefficient_layout='auto' for tagged, shell, Phi, or combined sources.")
+        if runtime.get("evaluator", "auto") == "native_cpu":
+            raise ValueError("Canonical coefficient_layout overrides require runtime.evaluator='torch' or 'auto'; native_cpu canonical binding is not integrated.")
     evaluator = runtime.get("evaluator", "auto")
     neighbors = runtime.get("neighbors", "auto")
     device = runtime.get("device", "cpu")
@@ -890,8 +919,10 @@ def resolve_basis_config(config, representation, runtime, *,
         "components": components,
         "runtime": {"evaluator": evaluator, "neighbors": neighbors,
                     "cache": {"mode": cache.get("mode", "auto")}, "dtype": dtype, "device": device,
-                    **({"construction": {"backend": constructor_backend}}
-                       if "backend" in construction else {})},
+                    **({"construction": {
+                        **({"backend": constructor_backend} if "backend" in construction else {}),
+                        **({"coefficient_layout": coefficient_layout} if coefficient_layout != "auto" else {})}}
+                       if "backend" in construction or coefficient_layout != "auto" else {})},
         "warnings": warnings,
         "capability_report": capabilities,
     }
@@ -1346,10 +1377,12 @@ def resolve_linear_fit_config(config, basis, *, check_optional_dependencies=True
 
 def _factor_construction_options(runtime):
     construction = runtime.get("construction", {})
-    _keys(construction, {"backend"}, "runtime.construction")
+    _keys(construction, {"backend", "coefficient_layout"}, "runtime.construction")
     backend = construction.get("backend", "auto")
     if not isinstance(backend, str) or backend not in CONSTRUCTION_BACKENDS:
         raise ValueError("runtime.construction.backend must be auto, cpp, or python.")
+    if construction.get("coefficient_layout", "auto") != "auto":
+        raise ValueError("External factor coefficient_layout overrides are not integrated; use coefficient_layout='auto'.")
     limits = runtime.get("resource_limits", {})
     _keys(limits, {"maximum_fixed_contents"}, "runtime.resource_limits")
     limit = limits.get("maximum_fixed_contents", 4096)
@@ -1469,7 +1502,7 @@ def _tagged_carrier_catalogue_config(component, representation, record_cap):
            if len(ranks) == 1 else
            {"tag_counts_by_rank": component["tag_counts_per_rank"]}),
         "input_Lmax": representation["parent"]["L"],
-        **({"angular_basis_backend": "normalized_cg_paths_v1",
+        **({"angular_basis_backend": component.get("angular_basis_backend", "normalized_cg_paths_v2"),
             "target_Ls": [representation["parent"]["L"]]}
            if "tag_realization" in component else {}),
         **({"source_sectors": representation["source_sectors"]}
