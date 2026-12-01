@@ -24,6 +24,9 @@ Model persistence
    * - Tagged physical image
      - versioned, hash-bound ``.ye3t.json``
      - ASE energy/forces/stress; tagged native/LAMMPS consumer where supported
+   * - Canonical V5 tagged or shell-density scalar fit
+     - saved ``.ye3t.json`` model and separately exported frozen ``.json`` potential
+     - ASE energy/forces/stress and ``ye3t`` native linear pair style; retained tags require explicit atom/image bindings
    * - Explicit ``bar_phi``
      - ``.phi.pt`` Torch bundle
      - ASE reference energy/forces/stress
@@ -146,8 +149,11 @@ YACE and LAMMPS
 ---------------
 
 ``LinearModel.export_lammps(path)`` delegates to the source's supported export:
-ordinary density uses strict scalar PACE ``.yace`` lowering; tagged image uses
-its native JSON schema; explicit Phi has no LAMMPS schema. YACE export
+PACE-compatible ordinary density uses strict scalar ``.yace`` lowering;
+compiler scalar C2 density, canonical V5 tagged and shell-density scalar models
+write the frozen compiler-owned source
+program for ``pair_style ye3t model_family canonical_linear``; older tagged
+images retain their native JSON schema; explicit Phi has no LAMMPS schema. YACE export
 does not apply to full-M density property models; use ``model.write`` and
 ``compute ye3t/property/atom`` for the native L1/L2 property route.
 Strict YACE export

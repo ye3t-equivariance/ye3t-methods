@@ -1,5 +1,6 @@
 """V5 rows consume the shared physical objective, ridge metric and offsets."""
 
+import json
 import numpy as np
 import pytest
 from ase import Atoms
@@ -116,6 +117,16 @@ def test_v5_shared_normalized_physical_ridge_and_fitted_offsets(mode, selected, 
     np.testing.assert_array_equal(restored.predict(frames[0], bindings=supplied[0])["forces"],
                                   model.predict(frames[0], bindings=supplied[0])["forces"])
     assert restored.reference_energies == model.reference_energies
+    native = json.loads(restored.export_lammps(tmp_path / "native.json").read_text())
+    assert native["source_kind"] == "tagged_star"
+    assert native["coordinate_ids"] == [label.identity for label in restored.labels]
+    if selected:
+        assert native["readout_scope"] == "center_selected_shared"
+        np.testing.assert_array_equal(native["beta"][0], restored._fitted["beta"])
+    else:
+        assert native["readout_scope"] == "per_species"
+        np.testing.assert_array_equal(np.asarray(native["beta"]).reshape(-1),
+                                      restored._fitted["beta"])
 
 
 @pytest.mark.parametrize("invalid", ["bindings", "composition"])

@@ -130,6 +130,11 @@ def test_ordinary_analytic_force_stress_and_normalized_fit_reload(tmp_path, spec
     assert json.loads(path.read_text())['schema'] == 'ye3t_methods_compiler_scalar_linear_v2'
     restored = LinearModel.read(path)
     assert restored.basis.source == 'density'
+    native = json.loads(restored.export_lammps(tmp_path/'density.native.json').read_text())
+    assert native['source_kind'] == 'density'
+    assert native['radial_source']['radial_family'] == 'chebyshev_c2_origin_regular_v1'
+    assert native['blocks'][0]['tag_count'] == 0
+    assert len(native['coordinate_ids']) == len(basis.labels)
     for system in frames:
         expected = (system.get_potential_energy(), system.get_forces(), system.get_stress())
         replay = system.copy()

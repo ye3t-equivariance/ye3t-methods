@@ -3788,12 +3788,23 @@ class LinearModel:
                                 evaluator=validation_evaluator, neighbors=validation_neighbors,
                                 **({"bindings": None if bindings is None else bindings[0]}
                                    if self.basis.source == "tagged_star" else {}))
-                            if (abs(replay.get_potential_energy() - first.get_potential_energy()) > 1e-8 or
-                                    not np.allclose(replay.get_forces(), first.get_forces(),
-                                                    rtol=0, atol=1e-7) or
-                                    request["stress_weight"] and
-                                    not np.allclose(replay.get_stress(), first.get_stress(),
-                                                    rtol=0, atol=1e-8)):
+                            energy = first.get_potential_energy()
+                            replay_energy = replay.get_potential_energy()
+                            forces = first.get_forces()
+                            replay_forces = replay.get_forces()
+                            # A fresh evaluation can change the summation order. Scale the
+                            # roundoff margin by the largest component before cancellation.
+                            roundoff = 32 * np.finfo(np.float64).eps
+                            force_atol = max(1e-7, roundoff * np.max(np.abs(forces), initial=0.0))
+                            stress_match = True
+                            if request["stress_weight"]:
+                                stress = first.get_stress()
+                                stress_atol = max(1e-8, roundoff * np.max(np.abs(stress), initial=0.0))
+                                stress_match = np.allclose(replay.get_stress(), stress,
+                                                           rtol=0, atol=stress_atol)
+                            if (not np.isclose(replay_energy, energy, rtol=roundoff, atol=1e-8) or
+                                    not np.allclose(replay_forces, forces, rtol=0, atol=force_atol) or
+                                    not stress_match):
                                 raise ValueError("Configured round_trip validation failed.")
                         report["results"]["round_trip"] = {"passed": True}
                 if self.basis.source in {"combined_scalar", "tagged_star"} or getattr(self.basis, "_compiler_scalar", False):
@@ -5135,8 +5146,31 @@ class LinearModel:
         return model
 
     def export_lammps(self, path):
-        if self.basis.source == "tagged_star":
-            raise ValueError("V5 tagged sources have no qualified native LAMMPS exporter; use write() for the Methods model artifact.")
+        if self.basis.source in {"tagged_star", "shell_density"} or (
+                self.basis.source == "density" and getattr(self.basis, "_compiler_scalar", False)):
+            if self._fitted is None:
+                raise RuntimeError("Fit or read a model before native export.")
+            from .native_linear_export import _native_linear_payload
+
+            target = Path(path)
+            if not target.suffix:
+                target = target.with_suffix(".json")
+            if target.suffix != ".json":
+                raise ValueError("Canonical linear native potentials use a .json path.")
+            encoded = json.dumps(_native_linear_payload(self), sort_keys=True,
+                                 separators=(",", ":"), allow_nan=False).encode("utf-8")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="wb", dir=target.parent,
+                                             prefix=target.name + ".", delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return target
         if getattr(self.basis, "_compiler_scalar", False):
             raise ValueError("Compiled scalar moment models export with write() for ASE; this radial/source path has no validated LAMMPS exporter.")
         if self._fitted is None:

@@ -154,6 +154,19 @@ YACE export for compatible models.
      - ``reference`` uses the Torch reference evaluator. ``native_polynomial``
        accelerates only the polynomial contraction. ``native_cpu`` uses the
        optional C++ library built from this package's ``native/`` source.
+   * - Canonical V5 ``tagged_star`` scalar
+     - ``reference`` or ``native_cpu``
+     - ``reference`` or ``native_cpu``
+     - Pooled and explicit fixed-tag ASE energy, forces, and stress use the
+       compiler's selected coordinates. ``export_lammps`` writes frozen
+       numerical tables for ``model_family canonical_linear``; fixed tags
+       additionally require an atom/image binding file in LAMMPS.
+   * - ``shell_density`` scalar
+     - ``auto`` or ``reference``
+     - ``auto`` or ``reference``
+     - ASE energy, forces, and stress use the configured shell windows and
+       saved radial transform. ``export_lammps`` writes the same frozen
+       source program for the native linear pair style.
    * - Configured tagged ``L>0`` per-atom multiplets
      - ``reference`` on CPU
      - ``reference`` on CPU

@@ -6,6 +6,8 @@ workflow is in publication/cost_comparison/refit_paper_ni.py. Outputs go under
 ~/ye3t-workflows or YE3T_WORKFLOW_ROOT. The auto source uses native angular
 tables when available and explicit PyTorch PACE radial spline derivatives;
 the printed source report records the operations used during fitting.
+The small training subset exercises the interface; use a separately qualified
+fit for accuracy comparisons.
 """
 import os
 from pathlib import Path
@@ -100,6 +102,7 @@ output = Path(config["metadata"]["output_path"])
 output.parent.mkdir(parents=True, exist_ok=True)
 artifact = model.write(output)
 restored = LinearModel.read(artifact)
+native = restored.export_lammps(output.with_suffix('.yace'))
 atoms = read(config["metadata"]["evaluation_structure"])
 metrics = restored.score([atoms], config=config)
 reference_energy = atoms.get_potential_energy()
@@ -109,6 +112,7 @@ atoms.calc = restored.ase_calculator(evaluator=config["runtime"]["evaluator"],
 print(basis)
 print("training structures", len(structures))
 print("saved model", artifact)
+print("native potential", native)
 print("validation reference energy / eV", reference_energy)
 print("validation predicted energy / eV", atoms.get_potential_energy())
 print("force shape", atoms.get_forces().shape)

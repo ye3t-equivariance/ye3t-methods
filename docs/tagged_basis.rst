@@ -58,10 +58,13 @@ prediction contracts the fitted weights with the scalar outputs before one
 combined position/strain derivative, reusing the same compiled maps.
 ``evaluator="auto"`` chooses the installed Core native CPU runtime when
 available and otherwise uses reference execution. Planning does not load or
-build the runtime. Native LAMMPS export is unavailable for this source and
-``export_lammps`` refuses before writing an artifact. ACE's carrier-graph
-workflow supports V5 sources; standalone ACE linear basis construction directs
-these explicit modes to the Methods public workflow.
+build the runtime. Fitted scalar V5 models export frozen compiler tables with
+``model.export_lammps("model.native.json")``. The LAMMPS
+``pair_style ye3t model_family canonical_linear`` route evaluates pooled
+sources directly. Retained sources additionally require an explicit versioned
+atom/image binding file through the pair style's ``bindings`` keyword. ACE's
+carrier-graph workflow supports V5 sources; standalone ACE linear basis
+construction directs these explicit modes to the Methods public workflow.
 
 Pooled and retained quickstarts
 ------------------------------

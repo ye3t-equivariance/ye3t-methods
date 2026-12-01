@@ -62,6 +62,9 @@ Choose an example
      - Select neighbor species through a fixed chemical embedding, ranks 1–4.
    * - ``density_fit.py``, ``tagged_fit.py``
      - Energy/force fits on 12 real Ni structures with the descriptor catalogues above.
+   * - ``fixed_retained_tagged_fit.py``
+     - Small synthetic two-tag fit with exact pre-counting, ASE replay, frozen
+       native export, explicit atom/image bindings and a LAMMPS input.
    * - ``combined_density_tagged_fit.py``
      - One linear fit using both physical sources and one saved model.
    * - ``shell_density_fit.py``

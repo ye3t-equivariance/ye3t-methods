@@ -264,6 +264,10 @@ def test_shell_linear_fit_reload_forces_stress_and_ase(tmp_path, monkeypatch):
     moved.parent.mkdir()
     path.rename(moved)
     restored = LinearModel.read(moved)
+    native = json.loads(restored.export_lammps(tmp_path / "native.json").read_text())
+    assert native["source_kind"] == "shell_density"
+    assert native["coordinate_ids"] == [label.identity for label in restored.labels]
+    np.testing.assert_array_equal(native["beta"][0], restored._fitted["beta"])
     copy = check.copy()
     copy.calc = restored.ase_calculator()
     np.testing.assert_allclose(copy.get_forces(), check.get_forces(), atol=1e-12)

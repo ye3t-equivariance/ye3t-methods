@@ -7,6 +7,8 @@ bound when the compiler can establish one. A catalogue can have unresolved
 physical independence even when its candidate coupling paths are available.
 Use `preflight_counts(kind="abstract")` to inspect the formal count.
 The fit or descriptor evaluation explicitly requests construction.
+`density_fit.py` also exports its fitted ordinary-density model as a YACE
+potential for the `ye3t` and `ye3t/kk` LAMMPS pair styles.
 
 ## Tagged descriptors and intermediate-content ladders
 
@@ -32,6 +34,16 @@ Each retained binding is an ordered tuple of distinct `(atom_index, cell_shift)`
 occurrences. These arguments remain explicit during evaluation. A pooled
 variant has its own source-image inventory; it cannot reuse a retained count
 after summing tag tuples.
+
+`fixed_retained_tagged_fit.py` is a compact synthetic four-atom fit with
+explicit two-tag bindings and angular inputs `l=1`. It pre-counts three
+independent coordinates, saves and reloads the fitted model, checks the ASE
+calculator, and writes a frozen native potential, a versioned atom/image
+binding file, and complete CPU and KOKKOS LAMMPS `run 0` inputs. Run the
+`.kk.in` input with `-k on g 1 -sf kk`. Its generated atom IDs match the ASE
+atom order; supply your own stable IDs and image shifts for a
+different system. The synthetic target is a software example, not a fitted
+scientific reference potential.
 
 ## Multispecies CPU export and mixed-source compatibility
 
@@ -125,7 +137,8 @@ catalogue and compares independent coordinates with evaluated columns.
 Toggle the Gaussian background to compare two retained shells with and
 without an unfiltered fixed role.
 `shell_density_fit.py` demonstrates shell fitting, saved models and ASE;
-shell LAMMPS deployment remains unavailable. `sklearn_fit.py` demonstrates an
+fitted scalar shell models can export frozen compiler tables for the LAMMPS
+`ye3t` pair style with `model_family canonical_linear`. `sklearn_fit.py` demonstrates an
 optional supplied linear scikit-learn estimator.
 
 LAMMPS needs a CPU ML-YE3T build supporting V4 tagged-Cauchy artifacts. A plugin
